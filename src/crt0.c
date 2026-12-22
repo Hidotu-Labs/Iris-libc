@@ -63,9 +63,34 @@ _Noreturn void __stack_chk_fail(void)
     _exit(134);
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+struct iris_rela {
+    uint64_t r_offset;
+    uint64_t r_info;
+    int64_t r_addend;
+};
+
+extern const struct iris_rela __rela_iplt_start[] __attribute__((weak));
+extern const struct iris_rela __rela_iplt_end[] __attribute__((weak));
+
+static void init_ifuncs(void)
+{
+    for (const struct iris_rela *rela = __rela_iplt_start; rela < __rela_iplt_end; rela++) {
+        if ((rela->r_info & 0xffffffffULL) == 37U /* R_X86_64_IRELATIVE */) {
+            void *(*resolver)(void) = (void *(*)(void))(uintptr_t)rela->r_addend;
+            void **slot = (void **)(uintptr_t)rela->r_offset;
+            *slot = resolver();
+        }
+    }
+}
+#endif
+
 _Noreturn void _start_c(long *stack)
 {
     init_tls();
+#if defined(__linux__) && defined(__x86_64__)
+    init_ifuncs();
+#endif
     int argc = (int)stack[0];
     char **argv = (char **)(stack + 1);
     char **envp = argv + argc + 1;

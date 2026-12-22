@@ -7,7 +7,7 @@ BENCH_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -fno-builtin
 
 LIBRARY = libc.a
 CRT0 = build/crt0.o
-OBJECTS = build/memory.o build/string.o build/string_x86_64.o build/string_extra.o build/unistd.o build/termios.o build/mman.o build/stdlib.o build/stdio.o build/stdio_extra.o build/ctype.o build/locale.o build/time.o
+OBJECTS = build/memory.o build/string.o build/string_x86_64.o build/string_extra.o build/unistd.o build/termios.o build/mman.o build/stdlib.o build/stdio.o build/stdio_extra.o build/ctype.o build/locale.o build/time.o build/setjmp.o build/assert.o build/inttypes.o build/math.o
 TEST = build/test_string
 BENCH = build/bench_string
 MUSL_BENCH = build/bench_string_musl
@@ -17,6 +17,8 @@ UNISTD_BENCH = build/bench_unistd
 UNISTD_MUSL_BENCH = build/bench_unistd_musl
 STDLIB_BENCH = build/bench_stdlib
 STDLIB_MUSL_BENCH = build/bench_stdlib_musl
+C11_BENCH = build/bench_c11
+C11_MUSL_BENCH = build/bench_c11_musl
 HELLO = build/hello
 FILE_COPY = build/file_copy
 LINE_SORT = build/line_sort
@@ -88,6 +90,22 @@ build/time.o: src/time.c include/time.h include/errno.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -Iinclude -Isrc -c $< -o $@
 
+build/setjmp.o: src/setjmp.c include/setjmp.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iinclude -Isrc -c $< -o $@
+
+build/assert.o: src/assert.c include/assert.h include/stdio.h include/stdlib.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iinclude -Isrc -c $< -o $@
+
+build/inttypes.o: src/inttypes.c include/inttypes.h include/stdlib.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iinclude -Isrc -c $< -o $@
+
+build/math.o: src/math.c include/math.h include/errno.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iinclude -Isrc -c $< -o $@
+
 $(TEST): tests/test_string.c src/memory.c src/string.c src/string_x86_64.c src/string_extra.c src/unistd.c src/mman.c src/stdlib.c src/stdio.c src/stdio_extra.c include/string.h include/unistd.h include/stdio.h include/fcntl.h include/sys/mman.h include/stdlib.h include/errno.h
 	mkdir -p build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fno-builtin -Iinclude -Isrc tests/test_string.c src/memory.c src/string.c src/string_x86_64.c src/string_extra.c src/unistd.c src/mman.c src/stdlib.c src/stdio.c src/stdio_extra.c -o $@
@@ -96,9 +114,14 @@ build/test_stdlib: tests/test_stdlib.c $(CRT0) $(LIBRARY) include/stdlib.h inclu
 	mkdir -p build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -nostdlib -static -fno-builtin -Iinclude $< $(CRT0) $(LIBRARY) -o $@
 
-test: $(TEST) build/test_stdlib
+build/test_c11: tests/test_c11.c $(CRT0) $(LIBRARY) include/assert.h include/inttypes.h include/math.h include/setjmp.h include/stdio.h include/stdlib.h include/string.h include/unistd.h
+	mkdir -p build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -nostdlib -static -fno-builtin -Iinclude $< $(CRT0) $(LIBRARY) -o $@
+
+test: $(TEST) build/test_stdlib build/test_c11
 	./$(TEST)
 	./build/test_stdlib
+	./build/test_c11
 
 $(HELLO): examples/hello.c $(LIBRARY) include/stdio.h
 	mkdir -p build
@@ -136,7 +159,7 @@ build/iris_memory_bench.o: src/memory.c include/string.h
 build/iris_string_bench.o: src/string.c include/string.h
 	mkdir -p build
 	$(HOST_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
-		-Dstrlen=iris_strlen -Dstrcmp=iris_strcmp -Dstrncmp=iris_strncmp \
+		-Dstrlen=iris_strlen -Dstrcmp=iris_strcmp -Dstrncmp=iris_strncmp -Dstrcoll=iris_strcoll \
 		-c $< -o $@
 
 build/iris_string_extra_bench.o: src/string_extra.c include/string.h include/errno.h
@@ -145,8 +168,11 @@ build/iris_string_extra_bench.o: src/string_extra.c include/string.h include/err
 		-Dmemchr=iris_memchr -Dstrchr=iris_strchr -Dstrrchr=iris_strrchr \
 		-Dstrcpy=iris_strcpy -Dstrncpy=iris_strncpy -Dstrcat=iris_strcat \
 		-Dstrncat=iris_strncat -Dstrpbrk=iris_strpbrk -Dstrspn=iris_strspn \
-		-Dstrcspn=iris_strcspn -Dstrcoll=iris_strcoll \
+		-Dstrcspn=iris_strcspn \
 		-Dstrstr=iris_strstr -Dstrerror=iris_strerror \
+		-Dstrdup=iris_strdup -Dstrndup=iris_strndup \
+		-Dstrtok=iris_strtok -Dstrtok_r=iris_strtok_r \
+		-Dmalloc=iris_malloc -Dmemcpy=iris_memcpy \
 		-c $< -o $@
 
 build/iris_string_extra_musl_bench.o: src/string_extra.c include/string.h include/errno.h
@@ -155,8 +181,11 @@ build/iris_string_extra_musl_bench.o: src/string_extra.c include/string.h includ
 		-Dmemchr=iris_memchr -Dstrchr=iris_strchr -Dstrrchr=iris_strrchr \
 		-Dstrcpy=iris_strcpy -Dstrncpy=iris_strncpy -Dstrcat=iris_strcat \
 		-Dstrncat=iris_strncat -Dstrpbrk=iris_strpbrk -Dstrspn=iris_strspn \
-		-Dstrcspn=iris_strcspn -Dstrcoll=iris_strcoll \
+		-Dstrcspn=iris_strcspn \
 		-Dstrstr=iris_strstr -Dstrerror=iris_strerror \
+		-Dstrdup=iris_strdup -Dstrndup=iris_strndup \
+		-Dstrtok=iris_strtok -Dstrtok_r=iris_strtok_r \
+		-Dmalloc=iris_malloc -Dmemcpy=iris_memcpy \
 		-c $< -o $@
 
 build/iris_string_x86_64_bench.o: src/string_x86_64.c include/string.h
@@ -164,7 +193,7 @@ build/iris_string_x86_64_bench.o: src/string_x86_64.c include/string.h
 	$(HOST_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
 		-Dmemcpy=iris_memcpy -Dmemmove=iris_memmove \
 		-Dmemset=iris_memset -Dmemcmp=iris_memcmp -Dmemchr=iris_memchr -Dstrrchr=iris_strrchr \
-		-Dstrlen=iris_strlen -Dstrcmp=iris_strcmp -Dstrncmp=iris_strncmp \
+		-Dstrlen=iris_strlen -Dstrcmp=iris_strcmp -Dstrncmp=iris_strncmp -Dstrcoll=iris_strcoll \
 		-c $< -o $@
 
 build/iris_unistd_bench.o: src/unistd.c include/unistd.h include/fcntl.h include/errno.h
@@ -196,12 +225,14 @@ build/iris_stdlib_bench.o: src/stdlib.c include/stdlib.h include/stdio.h include
 	$(HOST_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
 		-Dmalloc=iris_malloc -Dcalloc=iris_calloc -Drealloc=iris_realloc \
 		-Dfree=iris_free -Datexit=iris_atexit -Dexit=iris_exit -D_Exit=iris__Exit -Dabort=iris_abort \
-		-Dabs=iris_abs -Dlabs=iris_labs -Datoi=iris_atoi \
-		-Dgetenv=iris_getenv -Dsystem=iris_system -Dstrtod=iris_strtod \
+		-Dabs=iris_abs -Dlabs=iris_labs -Dllabs=iris_llabs -Datoi=iris_atoi \
+		-Dgetenv=iris_getenv -Dsetenv=iris_setenv -Dunsetenv=iris_unsetenv -Dsystem=iris_system -Dstrtod=iris_strtod \
 		-Dlocaleconv=iris_localeconv \
-		-Dstrtol=iris_strtol -Dstrtoul=iris_strtoul -Dqsort=iris_qsort \
+		-Dstrtol=iris_strtol -Dstrtoul=iris_strtoul -Dstrtoll=iris_strtoll -Dstrtoull=iris_strtoull \
+		-Drand=iris_rand -Dsrand=iris_srand -Dbsearch=iris_bsearch -Dqsort=iris_qsort \
 		-Dmmap=iris_mmap -Dmunmap=iris_munmap -D_exit=iris__exit \
 		-Dfflush=iris_fflush -Dmemset=iris_memset -Dmemcpy=iris_memcpy \
+		-Dstrncmp=iris_strncmp -Dstrchr=iris_strchr -Dstrlen=iris_strlen \
 		-c $< -o $@
 
 build/iris_ctype_bench.o: src/ctype.c include/ctype.h
@@ -284,7 +315,7 @@ build/iris_memory_musl_bench.o: src/memory.c include/string.h
 build/iris_string_musl_bench.o: src/string.c include/string.h
 	mkdir -p build
 	$(MUSL_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
-		-Dstrlen=iris_strlen -Dstrcmp=iris_strcmp -Dstrncmp=iris_strncmp \
+		-Dstrlen=iris_strlen -Dstrcmp=iris_strcmp -Dstrncmp=iris_strncmp -Dstrcoll=iris_strcoll \
 		-c $< -o $@
 
 build/iris_string_x86_64_musl_bench.o: src/string_x86_64.c include/string.h
@@ -292,7 +323,7 @@ build/iris_string_x86_64_musl_bench.o: src/string_x86_64.c include/string.h
 	$(MUSL_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
 		-Dmemcpy=iris_memcpy -Dmemmove=iris_memmove \
 		-Dmemset=iris_memset -Dmemcmp=iris_memcmp -Dmemchr=iris_memchr -Dstrrchr=iris_strrchr \
-		-Dstrlen=iris_strlen -Dstrcmp=iris_strcmp -Dstrncmp=iris_strncmp \
+		-Dstrlen=iris_strlen -Dstrcmp=iris_strcmp -Dstrncmp=iris_strncmp -Dstrcoll=iris_strcoll \
 		-c $< -o $@
 
 build/iris_unistd_musl_bench.o: src/unistd.c include/unistd.h include/fcntl.h include/errno.h
@@ -342,12 +373,50 @@ build/iris_stdlib_musl_bench.o: src/stdlib.c include/stdlib.h include/stdio.h in
 	$(MUSL_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
 		-Dmalloc=iris_malloc -Dcalloc=iris_calloc -Drealloc=iris_realloc \
 		-Dfree=iris_free -Datexit=iris_atexit -Dexit=iris_exit -D_Exit=iris__Exit -Dabort=iris_abort \
-		-Dabs=iris_abs -Dlabs=iris_labs -Datoi=iris_atoi \
-		-Dgetenv=iris_getenv -Dsystem=iris_system -Dstrtod=iris_strtod \
+		-Dabs=iris_abs -Dlabs=iris_labs -Dllabs=iris_llabs -Datoi=iris_atoi \
+		-Dgetenv=iris_getenv -Dsetenv=iris_setenv -Dunsetenv=iris_unsetenv -Dsystem=iris_system -Dstrtod=iris_strtod \
 		-Dlocaleconv=iris_localeconv \
-		-Dstrtol=iris_strtol -Dstrtoul=iris_strtoul -Dqsort=iris_qsort \
+		-Dstrtol=iris_strtol -Dstrtoul=iris_strtoul -Dstrtoll=iris_strtoll -Dstrtoull=iris_strtoull \
+		-Drand=iris_rand -Dsrand=iris_srand -Dbsearch=iris_bsearch -Dqsort=iris_qsort \
 		-Dmmap=iris_mmap -Dmunmap=iris_munmap -D_exit=iris__exit \
 		-Dfflush=iris_fflush -Dmemset=iris_memset -Dmemcpy=iris_memcpy \
+		-Dstrncmp=iris_strncmp -Dstrchr=iris_strchr -Dstrlen=iris_strlen \
+		-c $< -o $@
+
+build/iris_setjmp_bench.o: src/setjmp.c include/setjmp.h
+	mkdir -p build
+	$(HOST_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
+		-Dsetjmp=iris_setjmp -Dlongjmp=iris_longjmp -c $< -o $@
+
+build/iris_setjmp_musl_bench.o: src/setjmp.c include/setjmp.h
+	mkdir -p build
+	$(MUSL_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
+		-Dsetjmp=iris_setjmp -Dlongjmp=iris_longjmp -c $< -o $@
+
+build/iris_math_bench.o: src/math.c include/math.h include/errno.h
+	mkdir -p build
+	$(HOST_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
+		-Dfabs=iris_fabs -Dfabsf=iris_fabsf -Dcopysign=iris_copysign -Dcopysignf=iris_copysignf \
+		-Dfloor=iris_floor -Dfloorf=iris_floorf -Dceil=iris_ceil -Dceilf=iris_ceilf \
+		-Dtrunc=iris_trunc -Dtruncf=iris_truncf -Dround=iris_round -Droundf=iris_roundf \
+		-Dfmod=iris_fmod -Dfmodf=iris_fmodf -Dmodf=iris_modf -Dfrexp=iris_frexp -Dldexp=iris_ldexp \
+		-Dsqrt=iris_sqrt -Dsqrtf=iris_sqrtf -Dhypot=iris_hypot \
+		-Dexp=iris_exp -Dlog=iris_log -Dlog2=iris_log2 -Dlog10=iris_log10 -Dpow=iris_pow \
+		-Dsin=iris_sin -Dcos=iris_cos -Dtan=iris_tan -Dasin=iris_asin -Dacos=iris_acos \
+		-Datan=iris_atan -Datan2=iris_atan2 -Dsinh=iris_sinh -Dcosh=iris_cosh -Dtanh=iris_tanh \
+		-c $< -o $@
+
+build/iris_math_musl_bench.o: src/math.c include/math.h include/errno.h
+	mkdir -p build
+	$(MUSL_CC) $(BENCH_CFLAGS) -Iinclude -Isrc \
+		-Dfabs=iris_fabs -Dfabsf=iris_fabsf -Dcopysign=iris_copysign -Dcopysignf=iris_copysignf \
+		-Dfloor=iris_floor -Dfloorf=iris_floorf -Dceil=iris_ceil -Dceilf=iris_ceilf \
+		-Dtrunc=iris_trunc -Dtruncf=iris_truncf -Dround=iris_round -Droundf=iris_roundf \
+		-Dfmod=iris_fmod -Dfmodf=iris_fmodf -Dmodf=iris_modf -Dfrexp=iris_frexp -Dldexp=iris_ldexp \
+		-Dsqrt=iris_sqrt -Dsqrtf=iris_sqrtf -Dhypot=iris_hypot \
+		-Dexp=iris_exp -Dlog=iris_log -Dlog2=iris_log2 -Dlog10=iris_log10 -Dpow=iris_pow \
+		-Dsin=iris_sin -Dcos=iris_cos -Dtan=iris_tan -Dasin=iris_asin -Dacos=iris_acos \
+		-Datan=iris_atan -Datan2=iris_atan2 -Dsinh=iris_sinh -Dcosh=iris_cosh -Dtanh=iris_tanh \
 		-c $< -o $@
 
 build/iris_stdio_musl_bench.o: src/stdio.c include/stdio.h include/unistd.h include/fcntl.h include/string.h include/errno.h
@@ -383,6 +452,9 @@ $(UNISTD_BENCH): benchmarks/bench_unistd.c benchmarks/bench_common.h build/iris_
 $(STDLIB_BENCH): benchmarks/bench_stdlib.c benchmarks/bench_common.h build/iris_stdlib_bench.o build/iris_stdio_extra_bench.o build/iris_string_extra_bench.o build/iris_ctype_bench.o build/iris_locale_bench.o build/iris_mman_bench.o build/iris_unistd_bench.o build/iris_stdio_bench.o build/iris_memory_bench.o build/iris_string_x86_64_bench.o
 	$(HOST_CC) $(BENCH_CFLAGS) $< build/iris_stdlib_bench.o build/iris_stdio_extra_bench.o build/iris_string_extra_bench.o build/iris_ctype_bench.o build/iris_locale_bench.o build/iris_mman_bench.o build/iris_unistd_bench.o build/iris_stdio_bench.o build/iris_memory_bench.o build/iris_string_x86_64_bench.o -o $@
 
+$(C11_BENCH): benchmarks/bench_c11.c benchmarks/bench_common.h build/iris_setjmp_bench.o build/iris_math_bench.o build/iris_stdlib_bench.o build/iris_string_extra_bench.o build/iris_locale_bench.o build/iris_mman_bench.o build/iris_unistd_bench.o build/iris_stdio_bench.o build/iris_memory_bench.o build/iris_string_x86_64_bench.o
+	$(HOST_CC) $(BENCH_CFLAGS) $< build/iris_setjmp_bench.o build/iris_math_bench.o build/iris_stdlib_bench.o build/iris_string_extra_bench.o build/iris_locale_bench.o build/iris_mman_bench.o build/iris_unistd_bench.o build/iris_stdio_bench.o build/iris_memory_bench.o build/iris_string_x86_64_bench.o -lm -o $@
+
 $(MUSL_BENCH): benchmarks/bench_string.c $(MUSL_BENCH_OBJECTS)
 	$(MUSL_CC) $(BENCH_CFLAGS) -DBENCH_LIBC_NAME='"musl"' $^ -o $@
 
@@ -395,17 +467,22 @@ $(UNISTD_MUSL_BENCH): benchmarks/bench_unistd.c benchmarks/bench_common.h build/
 $(STDLIB_MUSL_BENCH): benchmarks/bench_stdlib.c benchmarks/bench_common.h build/iris_stdlib_musl_bench.o build/iris_stdio_extra_musl_bench.o build/iris_string_extra_musl_bench.o build/iris_ctype_musl_bench.o build/iris_locale_musl_bench.o build/iris_mman_musl_bench.o build/iris_unistd_musl_bench.o build/iris_stdio_musl_bench.o build/iris_memory_musl_bench.o build/iris_string_x86_64_musl_bench.o
 	$(MUSL_CC) $(BENCH_CFLAGS) -DBENCH_LIBC_NAME='"musl"' $< build/iris_stdlib_musl_bench.o build/iris_stdio_extra_musl_bench.o build/iris_string_extra_musl_bench.o build/iris_ctype_musl_bench.o build/iris_locale_musl_bench.o build/iris_mman_musl_bench.o build/iris_unistd_musl_bench.o build/iris_stdio_musl_bench.o build/iris_memory_musl_bench.o build/iris_string_x86_64_musl_bench.o -o $@
 
-benchmark: $(BENCH) $(STDIO_BENCH) $(UNISTD_BENCH) $(STDLIB_BENCH)
+$(C11_MUSL_BENCH): benchmarks/bench_c11.c benchmarks/bench_common.h build/iris_setjmp_musl_bench.o build/iris_math_musl_bench.o build/iris_stdlib_musl_bench.o build/iris_string_extra_musl_bench.o build/iris_locale_musl_bench.o build/iris_mman_musl_bench.o build/iris_unistd_musl_bench.o build/iris_stdio_musl_bench.o build/iris_memory_musl_bench.o build/iris_string_x86_64_musl_bench.o
+	$(MUSL_CC) $(BENCH_CFLAGS) -DBENCH_LIBC_NAME='"musl"' $< build/iris_setjmp_musl_bench.o build/iris_math_musl_bench.o build/iris_stdlib_musl_bench.o build/iris_string_extra_musl_bench.o build/iris_locale_musl_bench.o build/iris_mman_musl_bench.o build/iris_unistd_musl_bench.o build/iris_stdio_musl_bench.o build/iris_memory_musl_bench.o build/iris_string_x86_64_musl_bench.o -lm -o $@
+
+benchmark: $(BENCH) $(STDIO_BENCH) $(UNISTD_BENCH) $(STDLIB_BENCH) $(C11_BENCH)
 	./$(BENCH)
 	./$(STDIO_BENCH)
 	./$(UNISTD_BENCH)
 	./$(STDLIB_BENCH)
+	./$(C11_BENCH)
 
-benchmark-musl: $(MUSL_BENCH) $(STDIO_MUSL_BENCH) $(UNISTD_MUSL_BENCH) $(STDLIB_MUSL_BENCH)
+benchmark-musl: $(MUSL_BENCH) $(STDIO_MUSL_BENCH) $(UNISTD_MUSL_BENCH) $(STDLIB_MUSL_BENCH) $(C11_MUSL_BENCH)
 	./$(MUSL_BENCH)
 	./$(STDIO_MUSL_BENCH)
 	./$(UNISTD_MUSL_BENCH)
 	./$(STDLIB_MUSL_BENCH)
+	./$(C11_MUSL_BENCH)
 
 clean:
 	rm -rf build $(LIBRARY)

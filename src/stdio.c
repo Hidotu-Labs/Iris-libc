@@ -132,11 +132,12 @@ static FILE *allocate_stream(void)
     return NULL;
 }
 
-FILE *fopen(const char *path, const char *mode)
+static int parse_fopen_mode(const char *mode, int *open_flags_out,
+    unsigned int *stream_mode_out)
 {
-    if (path == NULL || mode == NULL || mode[0] == '\0') {
+    if (mode == NULL || mode[0] == '\0') {
         errno = EINVAL;
-        return NULL;
+        return -1;
     }
 
     int flags;
@@ -152,7 +153,7 @@ FILE *fopen(const char *path, const char *mode)
         stream_mode = STREAM_WRITE;
     } else {
         errno = EINVAL;
-        return NULL;
+        return -1;
     }
 
     int update = 0;
@@ -164,13 +165,33 @@ FILE *fopen(const char *path, const char *mode)
             binary = 1;
         } else {
             errno = EINVAL;
-            return NULL;
+            return -1;
         }
     }
     if (update) {
         flags &= ~(O_RDONLY | O_WRONLY);
         flags |= O_RDWR;
         stream_mode = STREAM_READ | STREAM_WRITE;
+    }
+
+    if (open_flags_out != NULL) {
+        *open_flags_out = flags;
+    }
+    *stream_mode_out = stream_mode;
+    return 0;
+}
+
+FILE *fopen(const char *path, const char *mode)
+{
+    if (path == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    int flags;
+    unsigned int stream_mode;
+    if (parse_fopen_mode(mode, &flags, &stream_mode) != 0) {
+        return NULL;
     }
 
     FILE *stream = allocate_stream();
@@ -186,6 +207,36 @@ FILE *fopen(const char *path, const char *mode)
     stream->file_descriptor = descriptor;
     stream->flags |= stream_mode;
     return stream;
+}
+
+FILE *fdopen(int file_descriptor, const char *mode)
+{
+    if (file_descriptor < 0) {
+        errno = EBADF;
+        return NULL;
+    }
+
+    unsigned int stream_mode;
+    if (parse_fopen_mode(mode, NULL, &stream_mode) != 0) {
+        return NULL;
+    }
+
+    FILE *stream = allocate_stream();
+    if (stream == NULL) {
+        return NULL;
+    }
+    stream->file_descriptor = file_descriptor;
+    stream->flags |= stream_mode;
+    return stream;
+}
+
+int fileno(FILE *stream)
+{
+    if (!stream_active(stream)) {
+        errno = EBADF;
+        return -1;
+    }
+    return stream->file_descriptor;
 }
 
 FILE *tmpfile(void)
@@ -215,33 +266,65 @@ FILE *tmpfile(void)
     return stream;
 }
 
+#if defined(__x86_64__)
+static inline int iris_path_exists(const char *path)
+{
+    unsigned char stat_buffer[144];
+    long result;
+
+    /* SYS_lstat avoids the credential-override overhead of access(2) on Linux. */
+    __asm__ volatile(
+        "syscall"
+        : "=a"(result)
+        : "a"(6L), "D"(path), "S"(stat_buffer)
+        : "rcx", "r11", "memory");
+    if (result < 0) {
+        errno = (int)(-result);
+        return -1;
+    }
+    return 0;
+}
+#endif
+
 char *tmpnam(char *buffer)
 {
     static char internal_buffer[L_tmpnam];
     static uint32_t sequence;
     static const char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    char *result = buffer == NULL ? internal_buffer : buffer;
     char path[] = "/tmp/iris-name-XXXXXX";
     size_t length = sizeof(path) - 1U - 6U;
 
     /* Like the C library's tmpnam, only check that the name is free; create nothing. */
+    uint32_t seed = ++sequence ^ (uint32_t)getpid();
     for (unsigned int attempt = 0; attempt < 128; attempt++) {
-        uint32_t value = ++sequence ^ (uint32_t)getpid() ^ (uint32_t)(attempt * 0x9e3779b9U);
+        uint32_t value = seed ^ (uint32_t)(attempt * 0x9e3779b9U);
         for (size_t index = 0; index < 6; index++) {
             value ^= value << 13;
             value ^= value >> 17;
             value ^= value << 5;
             path[length + index] = alphabet[value % 36U];
         }
+#if defined(__x86_64__)
+        int exists = iris_path_exists(path);
+        if (exists < 0) {
+            if (errno != ENOENT) {
+                return NULL;
+            }
+            memcpy(result, path, sizeof(path));
+            return result;
+        }
+#else
         int descriptor = open(path, O_RDONLY);
         if (descriptor < 0) {
             if (errno != ENOENT) {
                 return NULL;
             }
-            char *result = buffer == NULL ? internal_buffer : buffer;
-            strcpy(result, path);
+            memcpy(result, path, sizeof(path));
             return result;
         }
         close(descriptor);
+#endif
     }
     errno = EEXIST;
     return NULL;
@@ -295,14 +378,20 @@ int setvbuf(FILE *restrict stream, char *restrict buffer, int mode, size_t size)
         errno = EINVAL;
         return -1;
     }
-    if (fflush(stream) == EOF) {
+    unsigned int flags = stream->flags;
+    if (((flags & STREAM_LAST_READ) != 0 ||
+        ((flags & STREAM_LAST_WRITE) != 0 && stream->buffer_length != 0)) &&
+        fflush(stream) == EOF) {
         return -1;
     }
-    stream->flags &= ~(STREAM_UNBUFFERED | STREAM_LINE_BUFFERED);
+    flags = stream->flags & ~(STREAM_UNBUFFERED | STREAM_LINE_BUFFERED);
     if (mode == _IONBF) {
-        stream->flags |= STREAM_UNBUFFERED;
+        flags |= STREAM_UNBUFFERED;
     } else if (mode == _IOLBF) {
-        stream->flags |= STREAM_LINE_BUFFERED;
+        flags |= STREAM_LINE_BUFFERED;
+    }
+    if (flags != stream->flags) {
+        stream->flags = flags;
     }
     return 0;
 }
@@ -335,8 +424,30 @@ FILE *freopen(const char *restrict path, const char *restrict mode,
         errno = EINVAL;
         return NULL;
     }
-    fclose(stream);
-    return fopen(path, mode);
+    int flags;
+    unsigned int stream_mode;
+    if (parse_fopen_mode(mode, &flags, &stream_mode) != 0) {
+        return NULL;
+    }
+    if ((stream->flags & STREAM_LAST_WRITE) != 0) {
+        flush_stream(stream);
+    }
+    if ((stream->flags & STREAM_OWN_DESCRIPTOR) != 0) {
+        close(stream->file_descriptor);
+    }
+    int descriptor = (flags & O_CREAT) != 0
+        ? open(path, flags, 0666) : open(path, flags);
+    if (descriptor < 0) {
+        stream->flags = 0;
+        stream->buffer_length = 0;
+        stream->buffer_position = 0;
+        return NULL;
+    }
+    stream->file_descriptor = descriptor;
+    stream->flags = STREAM_ACTIVE | STREAM_OWN_DESCRIPTOR | stream_mode;
+    stream->buffer_length = 0;
+    stream->buffer_position = 0;
+    return stream;
 }
 
 int fseek(FILE *stream, long offset, int whence)

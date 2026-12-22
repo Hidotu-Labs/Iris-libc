@@ -23,5 +23,10 @@ size_t strspn(const char *string, const char *accept);
 size_t strcspn(const char *string, const char *reject);
 char *strstr(const char *string, const char *substring);
 char *strerror(int error_number);
+char *strdup(const char *string);
+char *strndup(const char *string, size_t count);
+char *strtok(char *restrict string, const char *restrict delimiters);
+char *strtok_r(char *restrict string, const char *restrict delimiters,
+    char **restrict save_pointer);
 
 #endif

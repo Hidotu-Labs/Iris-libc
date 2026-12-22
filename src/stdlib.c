@@ -240,10 +240,18 @@ char *getenv(const char *name)
     if (name == NULL || *name == '\0' || &environ == NULL || environ == NULL) {
         return NULL;
     }
+    char first = name[0];
+    char second = name[1] == '\0' ? '=' : name[1];
     for (char **entry = environ; *entry != NULL; entry++) {
-        /* Most entries stop at the first byte; only matching prefixes are walked. */
         const char *candidate = *entry;
-        const char *key = name;
+        if (candidate[0] != first || candidate[1] != second) {
+            continue;
+        }
+        if (name[1] == '\0') {
+            return (char *)candidate + 2;
+        }
+        candidate += 2;
+        const char *key = name + 2;
 
         while (*key != '\0' && *candidate == *key) {
             candidate++;
@@ -254,6 +262,104 @@ char *getenv(const char *name)
         }
     }
     return NULL;
+}
+
+static char **iris_environ_array = NULL;
+static size_t iris_environ_capacity = 0;
+
+static int find_env_index(const char *name, size_t name_length)
+{
+    if (&environ == NULL || environ == NULL) {
+        return -1;
+    }
+    for (size_t index = 0; environ[index] != NULL; index++) {
+        const char *entry = environ[index];
+        if (strncmp(entry, name, name_length) == 0 && entry[name_length] == '=') {
+            return (int)index;
+        }
+    }
+    return -1;
+}
+
+int setenv(const char *name, const char *value, int overwrite)
+{
+    if (name == NULL || *name == '\0' || strchr(name, '=') != NULL ||
+        value == NULL || &environ == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    size_t name_length = strlen(name);
+    int existing = find_env_index(name, name_length);
+    if (existing >= 0 && !overwrite) {
+        return 0;
+    }
+
+    size_t value_length = strlen(value);
+    char *entry = (char *)malloc(name_length + 1U + value_length + 1U);
+    if (entry == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    memcpy(entry, name, name_length);
+    entry[name_length] = '=';
+    memcpy(entry + name_length + 1U, value, value_length + 1U);
+
+    if (existing >= 0) {
+        environ[existing] = entry;
+        return 0;
+    }
+
+    size_t count = 0;
+    if (environ != NULL) {
+        while (environ[count] != NULL) {
+            count++;
+        }
+    }
+
+    if (environ != iris_environ_array || count + 2U > iris_environ_capacity) {
+        size_t new_capacity = count + 8U;
+        char **new_array = (char **)malloc(new_capacity * sizeof(char *));
+        if (new_array == NULL) {
+            free(entry);
+            errno = ENOMEM;
+            return -1;
+        }
+        for (size_t index = 0; index < count; index++) {
+            new_array[index] = environ[index];
+        }
+        if (environ == iris_environ_array) {
+            free(iris_environ_array);
+        }
+        iris_environ_array = new_array;
+        iris_environ_capacity = new_capacity;
+        environ = iris_environ_array;
+    }
+
+    environ[count] = entry;
+    environ[count + 1U] = NULL;
+    return 0;
+}
+
+int unsetenv(const char *name)
+{
+    if (name == NULL || *name == '\0' || strchr(name, '=') != NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (&environ == NULL || environ == NULL) {
+        return 0;
+    }
+
+    size_t name_length = strlen(name);
+    int index = find_env_index(name, name_length);
+    if (index < 0) {
+        return 0;
+    }
+    for (size_t cursor = (size_t)index; environ[cursor] != NULL; cursor++) {
+        environ[cursor] = environ[cursor + 1U];
+    }
+    return 0;
 }
 
 int system(const char *command)
@@ -271,6 +377,11 @@ int abs(int value)
 }
 
 long labs(long value)
+{
+    return value < 0 ? -value : value;
+}
+
+long long llabs(long long value)
 {
     return value < 0 ? -value : value;
 }
@@ -859,4 +970,202 @@ void qsort(void *base, size_t count, size_t size,
         return;
     }
     qsort_range((unsigned char *)base, 0, count - 1, size, compare);
+}
+
+unsigned long long strtoull(const char *restrict string,
+    char **restrict end_pointer, int base)
+{
+    const char *cursor = string;
+    while (is_space_char((unsigned char)*cursor)) {
+        cursor++;
+    }
+
+    int negative = 0;
+    if (*cursor == '-') {
+        negative = 1;
+        cursor++;
+    } else if (*cursor == '+') {
+        cursor++;
+    }
+
+    if (base == 0) {
+        if (cursor[0] == '0') {
+            if ((cursor[1] == 'x' || cursor[1] == 'X') &&
+                digit_value((unsigned char)cursor[2]) >= 0 &&
+                digit_value((unsigned char)cursor[2]) < 16) {
+                base = 16;
+                cursor += 2;
+            } else {
+                base = 8;
+            }
+        } else {
+            base = 10;
+        }
+    } else if (base == 16 && cursor[0] == '0' &&
+        (cursor[1] == 'x' || cursor[1] == 'X') &&
+        digit_value((unsigned char)cursor[2]) >= 0 &&
+        digit_value((unsigned char)cursor[2]) < 16) {
+        cursor += 2;
+    }
+
+    if (base < 2 || base > 36) {
+        errno = EINVAL;
+        if (end_pointer != NULL) {
+            *end_pointer = (char *)string;
+        }
+        return 0;
+    }
+
+    unsigned long long cutoff = ULLONG_MAX / (unsigned long long)base;
+    unsigned long long cutlim = ULLONG_MAX % (unsigned long long)base;
+    unsigned long long value = 0;
+    int any = 0;
+    int overflow = 0;
+
+    for (;;) {
+        int digit = digit_value((unsigned char)*cursor);
+        if (digit < 0 || digit >= base) {
+            break;
+        }
+        any = 1;
+        if (value > cutoff || (value == cutoff && (unsigned long long)digit > cutlim)) {
+            overflow = 1;
+        } else {
+            value = value * (unsigned long long)base + (unsigned long long)digit;
+        }
+        cursor++;
+    }
+
+    if (end_pointer != NULL) {
+        *end_pointer = (char *)(any ? cursor : string);
+    }
+    if (!any) {
+        return 0;
+    }
+    if (overflow) {
+        errno = ERANGE;
+        return ULLONG_MAX;
+    }
+    return negative ? (unsigned long long)(-(long long)value) : value;
+}
+
+long long strtoll(const char *restrict string, char **restrict end_pointer,
+    int base)
+{
+#if LONG_MAX == LLONG_MAX && LONG_MIN == LLONG_MIN
+    return strtol(string, end_pointer, base);
+#else
+    const char *cursor = string;
+    while (is_space_char((unsigned char)*cursor)) {
+        cursor++;
+    }
+
+    int negative = 0;
+    if (*cursor == '-') {
+        negative = 1;
+        cursor++;
+    } else if (*cursor == '+') {
+        cursor++;
+    }
+
+    if (base == 0) {
+        if (cursor[0] == '0') {
+            if ((cursor[1] == 'x' || cursor[1] == 'X') &&
+                digit_value((unsigned char)cursor[2]) >= 0 &&
+                digit_value((unsigned char)cursor[2]) < 16) {
+                base = 16;
+                cursor += 2;
+            } else {
+                base = 8;
+            }
+        } else {
+            base = 10;
+        }
+    } else if (base == 16 && cursor[0] == '0' &&
+        (cursor[1] == 'x' || cursor[1] == 'X') &&
+        digit_value((unsigned char)cursor[2]) >= 0 &&
+        digit_value((unsigned char)cursor[2]) < 16) {
+        cursor += 2;
+    }
+
+    if (base < 2 || base > 36) {
+        errno = EINVAL;
+        if (end_pointer != NULL) {
+            *end_pointer = (char *)string;
+        }
+        return 0;
+    }
+
+    unsigned long long limit = negative
+        ? (unsigned long long)LLONG_MAX + 1ULL : (unsigned long long)LLONG_MAX;
+    unsigned long long cutoff = limit / (unsigned long long)base;
+    unsigned long long cutlim = limit % (unsigned long long)base;
+    unsigned long long value = 0;
+    int any = 0;
+    int overflow = 0;
+
+    for (;;) {
+        int digit = digit_value((unsigned char)*cursor);
+        if (digit < 0 || digit >= base) {
+            break;
+        }
+        any = 1;
+        if (value > cutoff || (value == cutoff && (unsigned long long)digit > cutlim)) {
+            overflow = 1;
+        } else {
+            value = value * (unsigned long long)base + (unsigned long long)digit;
+        }
+        cursor++;
+    }
+
+    if (end_pointer != NULL) {
+        *end_pointer = (char *)(any ? cursor : string);
+    }
+    if (!any) {
+        return 0;
+    }
+    if (overflow) {
+        errno = ERANGE;
+        return negative ? LLONG_MIN : LLONG_MAX;
+    }
+    if (negative) {
+        return value == (unsigned long long)LLONG_MAX + 1ULL
+            ? LLONG_MIN : -(long long)value;
+    }
+    return (long long)value;
+#endif
+}
+
+static uint64_t iris_rand_state = 1ULL;
+
+void srand(unsigned int seed)
+{
+    iris_rand_state = (uint64_t)seed;
+}
+
+int rand(void)
+{
+    iris_rand_state = iris_rand_state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (int)((iris_rand_state >> 33) & (uint64_t)RAND_MAX);
+}
+
+void *bsearch(const void *key, const void *base, size_t count, size_t size,
+    int (*compare)(const void *, const void *))
+{
+    const unsigned char *bytes = (const unsigned char *)base;
+    while (count != 0) {
+        size_t half = count / 2;
+        const unsigned char *element = bytes + half * size;
+        int cmp = compare(key, element);
+        if (cmp == 0) {
+            return (void *)element;
+        }
+        if (cmp < 0) {
+            count = half;
+        } else {
+            bytes = element + size;
+            count -= half + 1;
+        }
+    }
+    return NULL;
 }

@@ -33,5 +33,5 @@ int tcsetattr(int file_descriptor, int action, const struct termios *settings)
 int isatty(int file_descriptor)
 {
     struct termios settings;
-    return tcgetattr(file_descriptor, &settings) == 0;
+    return ioctl(file_descriptor, TCGETS, &settings) == 0;
 }

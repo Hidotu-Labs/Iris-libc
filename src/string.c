@@ -111,6 +111,11 @@ int strcmp(const char *left, const char *right)
         SIZE_MAX, 0);
 }
 
+int strcoll(const char *left, const char *right)
+{
+    return strcmp(left, right);
+}
+
 int strncmp(const char *left, const char *right, size_t count)
 {
     return compare_strings((const unsigned char *)left, (const unsigned char *)right,

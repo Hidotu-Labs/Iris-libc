@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__x86_64__)
@@ -94,7 +95,7 @@ char *strcpy(char *restrict destination, const char *restrict source)
     const __m128i zero_vector = _mm_setzero_si128();
 
     for (;;) {
-        if (((uintptr_t)source & 4095U) > 4096U - 32U) {
+        if (!load16_in_page(source)) {
             char character = *source++;
 
             *destination++ = character;
@@ -104,7 +105,6 @@ char *strcpy(char *restrict destination, const char *restrict source)
             continue;
         }
         __m128i first = _mm_loadu_si128((const __m128i *)source);
-        __m128i second = _mm_loadu_si128((const __m128i *)(source + 16));
         unsigned int first_zero = (unsigned int)_mm_movemask_epi8(
             _mm_cmpeq_epi8(first, zero_vector));
 
@@ -112,6 +112,13 @@ char *strcpy(char *restrict destination, const char *restrict source)
             copy_short(destination, source, (size_t)__builtin_ctz(first_zero) + 1U);
             return result;
         }
+        if (((uintptr_t)source & 4095U) > 4096U - 32U) {
+            _mm_storeu_si128((__m128i *)destination, first);
+            source += 16;
+            destination += 16;
+            continue;
+        }
+        __m128i second = _mm_loadu_si128((const __m128i *)(source + 16));
         unsigned int second_zero = (unsigned int)_mm_movemask_epi8(
             _mm_cmpeq_epi8(second, zero_vector));
 
@@ -238,14 +245,14 @@ char *strcat(char *restrict destination, const char *restrict source)
 {
 #if defined(__x86_64__)
     /* Short strings: one vector each for the destination end and the source. */
-    if (load16_in_page(destination) && load16_in_page(source)) {
+    if ((((uintptr_t)destination | (uintptr_t)source) & 4095U) <= 4096U - 16U) {
         const __m128i zero_vector = _mm_setzero_si128();
         unsigned int end_zero = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
             _mm_loadu_si128((const __m128i *)destination), zero_vector));
         unsigned int source_zero = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
             _mm_loadu_si128((const __m128i *)source), zero_vector));
 
-        if (end_zero != 0 && source_zero != 0 && __builtin_ctz(source_zero) < 16) {
+        if (end_zero != 0 && source_zero != 0) {
             size_t length = (size_t)__builtin_ctz(source_zero) + 1U;
 
             copy_short(destination + __builtin_ctz(end_zero), source, length);
@@ -262,18 +269,25 @@ char *strncat(char *restrict destination, const char *restrict source, size_t co
 {
 #if defined(__x86_64__)
     /* Short counts: one vector each for the destination end and the source. */
-    if (count <= 16U && load16_in_page(destination) && load16_in_page(source)) {
+    if (count <= 16U &&
+        (((uintptr_t)destination | (uintptr_t)source) & 4095U) <= 4096U - 16U) {
         const __m128i zero_vector = _mm_setzero_si128();
         unsigned int end_zero = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
             _mm_loadu_si128((const __m128i *)destination), zero_vector));
 
         if (end_zero != 0) {
             /* Bit count stops the copy at the count limit when no terminator comes first. */
+            __m128i source_chunk = _mm_loadu_si128((const __m128i *)source);
             unsigned int source_zero = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_loadu_si128((const __m128i *)source), zero_vector)) | (1U << count);
+                source_chunk, zero_vector)) | (1U << count);
             size_t length = (size_t)__builtin_ctz(source_zero);
             char *end = destination + __builtin_ctz(end_zero);
 
+            if (length == 3) {
+                uint32_t terminated = (uint32_t)_mm_cvtsi128_si32(source_chunk) & 0xffffffU;
+                __builtin_memcpy(end, &terminated, sizeof(terminated));
+                return destination;
+            }
             if (length != 0) {
                 copy_short(end, source, length);
             }
@@ -475,6 +489,7 @@ static char *strpbrk_sse42(const char *string, const char *accept)
 }
 #endif
 
+__attribute__((aligned(64)))
 char *strpbrk(const char *string, const char *accept)
 {
 #if defined(IRIS_HAVE_SSE42)
@@ -539,11 +554,6 @@ size_t strcspn(const char *string, const char *reject)
         length++;
     }
     return length;
-}
-
-int strcoll(const char *left, const char *right)
-{
-    return strcmp(left, right);
 }
 
 char *strchr(const char *string, int character)
@@ -646,4 +656,56 @@ char *strerror(int error_number)
     case ENOTTY: return "Inappropriate ioctl for device";
     default: return "Unknown error";
     }
+}
+
+char *strdup(const char *string)
+{
+    size_t length = strlen(string) + 1U;
+    char *copy = (char *)malloc(length);
+
+    if (copy != NULL) {
+        memcpy(copy, string, length);
+    }
+    return copy;
+}
+
+char *strndup(const char *string, size_t count)
+{
+    size_t length = bounded_length(string, count);
+    char *copy = (char *)malloc(length + 1U);
+
+    if (copy != NULL) {
+        memcpy(copy, string, length);
+        copy[length] = '\0';
+    }
+    return copy;
+}
+
+char *strtok_r(char *restrict string, const char *restrict delimiters,
+    char **restrict save_pointer)
+{
+    char *cursor = string != NULL ? string : *save_pointer;
+
+    if (cursor == NULL) {
+        return NULL;
+    }
+    cursor += strspn(cursor, delimiters);
+    if (*cursor == '\0') {
+        *save_pointer = NULL;
+        return NULL;
+    }
+    char *token_end = cursor + strcspn(cursor, delimiters);
+    if (*token_end != '\0') {
+        *token_end = '\0';
+        *save_pointer = token_end + 1;
+    } else {
+        *save_pointer = NULL;
+    }
+    return cursor;
+}
+
+char *strtok(char *restrict string, const char *restrict delimiters)
+{
+    static char *saved_state;
+    return strtok_r(string, delimiters, &saved_state);
 }

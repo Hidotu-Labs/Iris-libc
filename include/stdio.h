@@ -30,6 +30,8 @@ int vsnprintf(char *buffer, size_t size, const char *format, va_list arguments);
 int sprintf(char *restrict buffer, const char *restrict format, ...);
 int vsprintf(char *restrict buffer, const char *restrict format, va_list arguments);
 FILE *fopen(const char *path, const char *mode);
+FILE *fdopen(int file_descriptor, const char *mode);
+int fileno(FILE *stream);
 FILE *freopen(const char *restrict path, const char *restrict mode, FILE *restrict stream);
 FILE *tmpfile(void);
 char *tmpnam(char *buffer);
