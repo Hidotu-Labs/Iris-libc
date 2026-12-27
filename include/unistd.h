@@ -20,5 +20,21 @@ int ftruncate(int file_descriptor, off_t length);
 int isatty(int file_descriptor);
 _Noreturn void _exit(int status);
 pid_t getpid(void);
+int gethostname(char *name, size_t size);
+int faccessat(int fd, const char *path, int mode, int flags);
+pid_t tcgetpgrp(int fd);
+#define F_OK 0
+#define R_OK 4
+#define W_OK 2
+#define X_OK 1
+int chdir(const char *path);
+int fchdir(int fd);
+char *getcwd(char *buffer, size_t size);
+int chown(const char *path, uid_t owner, gid_t group);
+int lchown(const char *path, uid_t owner, gid_t group);
+int fchown(int fd, uid_t owner, gid_t group);
+ssize_t readlink(const char *path, char *buffer, size_t size);
+ssize_t readlinkat(int fd, const char *path, char *buffer, size_t size);
+pid_t fork(void);
 
 #endif

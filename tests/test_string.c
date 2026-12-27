@@ -107,6 +107,18 @@ static int check_vector_paths(void)
         original[index] = (unsigned char)(index * 23U + 11U);
     }
 
+    for (size_t shift = 1; shift <= 128; shift++) {
+        for (size_t length = 257; length <= 513; length += 31) {
+            memcpy(actual, original, sizeof(actual));
+            memmove(actual + shift, actual, length);
+            for (size_t i = 0; i < sizeof(actual); i++) {
+                size_t source = i >= shift && i < shift + length ? i - shift : i;
+                if (actual[i] != original[source])
+                    return 1;
+            }
+        }
+    }
+
     for (size_t source_offset = 0; source_offset < 32; source_offset++) {
         for (size_t destination_offset = 0; destination_offset < 32; destination_offset++) {
             for (size_t index = 0; index < sizeof(actual); index++) {
@@ -208,6 +220,15 @@ static int check_page_edge_strings(void)
         return 3;
     }
 
+    /* The set itself can end at a guard page or exceed one SIMD lane. */
+    char *short_set = mapping + page_size - 4;
+    memcpy(short_set, "abc", 4);
+    if (strspn("abbcd", short_set) != 4 ||
+        strspn("pqrs", "abcdefghijklmnopqr") != 3) {
+        munmap(mapping, mapping_size);
+        return 4;
+    }
+
     char *last_byte = mapping + page_size - 1;
     *last_byte = '\0';
     int failed = strlen(last_byte) != 0 || strcmp(last_byte, "") != 0 ||
@@ -216,8 +237,47 @@ static int check_page_edge_strings(void)
         failed = 1;
     }
 
-    /* After strcmp's 32-byte prefix, its AVX-512 path compares this exact
-     * 256-byte range, ending at the readable page boundary. */
+    /* Vary the count and alignment, including zero-length operations
+       at a guard page and copies whose last legal byte is the NUL. */
+    for (size_t n = 0; n <= 520; ++n) {
+        char *a = mapping + page_size - n;
+        char *b = mapping + 3 * page_size - n;
+        memset(a, 'a', n);
+        memset(b, 'a', n);
+        if (memcmp(a, b, n) || strncmp(a, b, n) || memchr(a, 0, n))
+            failed = 1;
+        if (!n)
+            continue;
+        /* Force opposite ordering at the first and last mismatches.
+           This covers overlapping loads and unsigned high-bit bytes. */
+        if (n < 64) {
+            for (size_t i = 0; i < n; ++i) {
+                b[n - 1] = 0;
+                b[i] = (char)0xff;
+                if (memcmp(a, b, n) >= 0 || memcmp(b, a, n) <= 0)
+                    failed = 1;
+                b[i] = 'a';
+            }
+        }
+        b[n - 1] = 'b';
+        if (memcmp(a, b, n) >= 0 || strncmp(a, b, n) >= 0 ||
+            memchr(b, 'b', n) != b + n - 1)
+            failed = 1;
+        a[n - 1] = 0;
+        if (strchr(a, 0) != a + n - 1 || strchr(a, 'x') != NULL)
+            failed = 1;
+        if (strcpy(b, a) != b || strcmp(a, b) || strspn(b, "a") != n - 1 ||
+            strpbrk(b, "zyx") || strpbrk(b, "0123456789bcdefg"))
+            failed = 1;
+        if (n >= 2) {
+            b[0] = 'z';
+            b[1] = 0;
+            if (strcat(b, a + 1) != b || b[0] != 'z' || strcmp(b + 1, a + 1))
+                failed = 1;
+        }
+    }
+
+    /* Compare across several vector boundaries ending at the guard. */
     char *left = last_byte - 287;
     char *right = mapping + page_size * 3 - 288;
     for (size_t index = 0; index < 287; index++) {
@@ -251,6 +311,34 @@ static int check_page_edge_strings(void)
     }
     munmap(mapping, mapping_size);
     return failed ? 4 : 0;
+}
+
+/* Cross page boundaries at different offsets, including cases where
+   the page tail overlaps a previously checked comparison block. */
+static int check_long_comparisons(void)
+{
+    static _Alignas(4096) char a[12288], b[12288];
+    const size_t shifts[] = {0, 1, 31, 32, 63, 127, 255, 4095};
+    const size_t positions[] = {31, 32, 127, 128, 255, 256, 287, 288, 511, 512,
+                                3967, 4032, 4095, 4096, 4097, 8191};
+    for (size_t s = 0; s < sizeof shifts / sizeof shifts[0]; ++s) {
+        char *x = a + shifts[s];
+        char *y = b + shifts[(s + 1) % (sizeof shifts / sizeof shifts[0])];
+        memset(x, 'a', 8192);
+        memset(y, 'a', 8192);
+        x[8192] = y[8192] = 0;
+        if (strlen(x) != 8192 || strcmp(x, y) || strncmp(x, y, 8192)) return 1;
+        for (size_t i = 0; i < sizeof positions / sizeof positions[0]; ++i) {
+            size_t n = positions[i];
+            y[n] = (char)0xff;
+            if (strncmp(x, y, n) || strncmp(x, y, n + 1) >= 0 ||
+                strcmp(x, y) >= 0 || strcmp(y, x) <= 0) return 2;
+            x[n - 1] = y[n - 1] = 0;
+            if (strcmp(x, y) || strncmp(x, y, n + 1)) return 3;
+            x[n - 1] = y[n - 1] = y[n] = 'a';
+        }
+    }
+    return 0;
 }
 
 static int check_extended_strings(void)
@@ -376,6 +464,10 @@ static int check_stdio(void)
         strcmp(buffer, "0 0.01") != 0 || snprintf(buffer, sizeof(buffer), "%.0f", 0.5) != 1 ||
         strcmp(buffer, "1") != 0) {
         return 15;
+    }
+    if (snprintf(buffer, sizeof buffer, "%.2f %.3f %.2f", 252.25, 0.125, 99.999) != 19 ||
+        strcmp(buffer, "252.25 0.125 100.00") != 0) {
+        return 16;
     }
     if (sprintf(buffer, "[%s:%d]", "iris", 7) != 8 ||
         strcmp(buffer, "[iris:7]") != 0) {
@@ -954,6 +1046,8 @@ int main(void)
     if (page_result != 0) {
         return 30 + page_result;
     }
+    int long_result = check_long_comparisons();
+    if (long_result != 0) return 115 + long_result;
     int extended_string_result = check_extended_strings();
     if (extended_string_result != 0) {
         return 35 + extended_string_result;

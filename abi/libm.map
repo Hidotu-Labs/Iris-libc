@@ -1,0 +1,8 @@
+GLIBC_2.2.5 {
+    global: fabs; fabsf; copysign; copysignf; trunc; truncf; floor; floorf;
+        ceil; ceilf; round; roundf; modf; frexp; ldexp; fmod; fmodf; sqrt;
+        sqrtf; log10; sin; cos; tan; atan; atan2; asin; acos; sinh; cosh; tanh;
+    local: *;
+};
+GLIBC_2.29 { global: log2; log; exp; pow; } GLIBC_2.2.5;
+GLIBC_2.35 { global: hypot; } GLIBC_2.29;

@@ -85,7 +85,7 @@ float truncf(float x)
     return bits_to_float(bits & ~mask);
 }
 
-#if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__) && !defined(__clang__)
+#if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__) && !defined(__clang__) && !defined(IRIS_DISABLE_IFUNC)
 #define IRIS_HAVE_IFUNC 1
 #endif
 
@@ -408,16 +408,13 @@ static double fmod_fma(double x, double y)
     int ex = (int)(ax >> 52);
     int ey = (int)(ay >> 52);
 
-    if (__builtin_expect(ey > 0 && ey < 0x7ff && ex < 0x7ff && ex >= ey && (ex - ey) <= 51, 1)) {
-        if (ax <= ay) {
-            return ax == ay ? bits_to_double(sign) : x;
-        }
+    /* A bounded exponent difference also bounds the quotient. When x
+       is smaller with the same exponent, truncation yields zero. */
+    if (__builtin_expect(ey != 0 && ex < 0x7ff && (unsigned)(ex - ey) <= 51U, 1)) {
         double ax_d = bits_to_double(ax);
         double ay_d = bits_to_double(ay);
-        double q;
-        __asm__("roundsd $0x0b, %1, %0" : "=x"(q) : "x"(ax_d / ay_d));
-        double r;
-        __asm__("vfnmadd213sd %2, %1, %0" : "=x"(r) : "x"(q), "x"(ax_d), "0"(ay_d));
+        double q = __builtin_trunc(ax_d / ay_d);
+        double r = __builtin_fma(-q, ay_d, ax_d);
         if (__builtin_expect(r < 0.0, 0)) {
             r += ay_d;
         } else if (__builtin_expect(r >= ay_d, 0)) {
@@ -887,6 +884,9 @@ double log(double x)
 
 double log2(double x)
 {
+    /* Avoid rounding through the natural logarithm for powers of two. */
+    int exponent;
+    if (frexp(x, &exponent) == 0.5) return exponent - 1;
     return log(x) * M_LOG2E;
 }
 
@@ -952,6 +952,7 @@ static double pow_slow(double x, double y)
     return negate ? -result : result;
 }
 
+#if defined(IRIS_HAVE_IFUNC)
 static double pow_generic(double x, double y)
 {
     uint64_t ix = double_to_bits(x);
@@ -965,7 +966,6 @@ static double pow_generic(double x, double y)
     return pow_slow(x, y);
 }
 
-#if defined(IRIS_HAVE_IFUNC)
 __attribute__((target("fma")))
 static double pow_fma(double x, double y)
 {

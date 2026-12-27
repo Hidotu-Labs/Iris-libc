@@ -7,6 +7,11 @@
 
 typedef long clock_t;
 
+struct timespec {
+    time_t tv_sec;
+    long tv_nsec;
+};
+
 struct tm {
 	int tm_sec;
 	int tm_min;
@@ -17,6 +22,8 @@ struct tm {
 	int tm_wday;
 	int tm_yday;
 	int tm_isdst;
+	long tm_gmtoff;
+	const char *tm_zone;
 };
 
 #ifndef IRIS_TIME_IMPLEMENTATION
@@ -30,6 +37,11 @@ static inline time_t time(time_t *timer)
 time_t time(time_t *timer);
 #endif
 
+#define CLOCK_REALTIME 0
+#define CLOCK_MONOTONIC 1
+int clock_gettime(int id, struct timespec *time);
+time_t timegm(struct tm *time);
+void tzset(void);
 clock_t clock(void);
 double difftime(time_t end, time_t beginning);
 struct tm *gmtime(const time_t *timer);

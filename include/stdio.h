@@ -55,6 +55,8 @@ int puts(const char *string);
 int feof(FILE *stream);
 int ferror(FILE *stream);
 void clearerr(FILE *stream);
+ssize_t getdelim(char **restrict line, size_t *restrict capacity, int delimiter,
+    FILE *restrict stream);
 ssize_t getline(char **restrict line, size_t *restrict capacity,
 	FILE *restrict stream);
 int vsscanf(const char *restrict input, const char *restrict format,

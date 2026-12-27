@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Iris libc · GNU coreutils compatibility</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#18233a;--muted:#58667d;--line:#dce3eb;--green:#007667;--nav:#121e37}
+body{margin:0;background:#f5f7fb;color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main,header>div{width:min(1190px,94%);margin:auto}
+header{background:var(--nav);color:white}
+header>div,.row,.brand,.tools,.summary,.metrics,.legend{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+header>div{min-height:68px;justify-content:space-between;padding:12px 0}
+.brand{font-size:19px;font-weight:700;gap:10px;letter-spacing:-.6px}
+.brand span{color:#b3c2da;font-weight:450;font-size:14px;padding-left:18px;margin-left:8px;border-left:1px solid #536079;letter-spacing:0}
+header time{color:#b9c6dc;font-size:13px}
+main{padding:32px 0 56px}
+.row{justify-content:space-between}
+h1,h2,p{margin:0}h1{font-size:clamp(26px,4vw,36px);letter-spacing:-1.4px;line-height:1.25}
+h2{font-size:19px;letter-spacing:-.5px}
+p,small,.hint{color:var(--muted)}
+p{font-size:14px;margin-top:6px}
+button,input{font:inherit;color:inherit;border:1px solid var(--line);background:white;border-radius:8px;padding:8px 12px}
+button{cursor:pointer;font-weight:550;font-size:13px}
+button:hover{border-color:#7489a8}
+:focus-visible{outline:3px solid #4774d8;outline-offset:2px}
+section,dialog{background:#fff;border:1px solid var(--line);border-radius:16px;padding:24px;box-shadow:0 3px 8px #14223e04}
+section{margin-top:22px}
+.summary{gap:32px}
+.score{width:200px}
+#score{display:block;font-size:44px;line-height:1.15;letter-spacing:-2px;font-weight:700;font-variant-numeric:tabular-nums}
+#score small{font-size:25px;font-weight:450;letter-spacing:0}
+.hint{font-size:13px}
+.gain{color:var(--green);font-size:13px;font-weight:650;margin-top:7px}
+.breakdown{flex:1;min-width:min(100%,350px)}
+.metrics{justify-content:space-between;gap:12px;margin-top:17px}
+.metrics strong{font-size:18px;margin-right:4px}
+.track{height:16px;border-radius:5px;overflow:hidden;display:flex;gap:3px;margin-top:8px}
+.track span,.dot{background:var(--color)}
+.passed{--color:#109582;--soft:#e7f7f2;--dark:#09594f}
+.failed{--color:#d43d62;--soft:#ffedf2;--dark:#952446}
+.blocked{--color:#d98719;--soft:#fff3df;--dark:#834708}
+.unverified{--color:#8493af;--soft:#edf1f7;--dark:#4e5e78}
+.absent{--color:#a6a6ab;--soft:#f3f3f5;--dark:#585963}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;flex:none}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 296px;gap:20px;align-items:start}
+.tools{gap:6px;margin:16px 0;flex-wrap:wrap}
+.tools button{border:0;color:var(--muted);font-size:13px;padding:7px 10px}
+.tools button[aria-pressed=true]{background:var(--nav);color:white}
+input{font-size:14px;max-width:100%;width:230px}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:7px}
+.tile{font:600 13px ui-monospace,monospace;display:flex;align-items:center;padding:11px 9px;border:1px solid transparent;background:var(--soft);color:var(--dark);border-radius:6px}
+.tile:hover{border-color:var(--color)}
+aside section{padding:20px}
+.rank{display:block;text-align:left;width:100%;border:0;border-top:1px solid var(--line);border-radius:0;margin-top:12px;padding:12px 0 0;font-weight:500;overflow-wrap:anywhere}
+.rank:hover{color:var(--green)}
+.rank b{float:right;padding-left:8px}
+.rank i{display:block;height:5px;background:#e4a149;border-radius:6px;margin-top:7px}
+#showing{display:block;margin-top:15px}
+code{font:13px/1.7 ui-monospace,monospace;overflow-wrap:anywhere}
+dialog{color:inherit;width:min(570px,94%);max-height:85vh;padding:26px}
+dialog::backdrop{background:#08132977}
+dialog h2{font:700 24px monospace}
+dialog h3{font-size:14px;margin:18px 0 5px}
+dialog p{overflow-wrap:anywhere}
+.test{border-top:1px solid var(--line);padding:12px 0}
+.test small{display:block;margin:3px 0}
+#download{display:flex;gap:7px;align-items:center}
+@media(max-width:930px){.layout{grid-template-columns:1fr}aside{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}.summary{gap:18px}}
+@media(max-width:600px){section,aside section{padding:16px}.metrics{display:grid;grid-template-columns:1fr 1fr}.brand span{font-size:12px}header>div{gap:6px}.tools{gap:2px}input{width:100%}#grid{grid-template-columns:repeat(auto-fill,minmax(96px,1fr))}.tile{padding:10px 6px;font-size:12px}main{padding-top:22px}}
+</style>
+<header><div><div class="brand"><svg width="31" height="31" viewBox="-18 -18 36 36" aria-hidden="true">
+<g fill="none" stroke="#56dfc1" stroke-width="3.4"><circle r="12" stroke-dasharray="7.07 2.355"/><circle r="6" stroke="#b4f4e8"/></g></svg>Iris libc<span>Compatibility lab</span></div><time id="date"></time></div></header>
+<main>
+<div class="row"><div><h1>GNU coreutils</h1><p>Standalone Iris loader compared with the system runtime · Linux x86-64</p></div>
+<button id="download"><svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.5" fill="none" aria-hidden="true"><path d="M8 1v9M4 6l4 4 4-4M2 10v4h12v-4"/></svg>Export JSON</button></div>
+<section class="summary"><div class="score"><span class="hint">Commands passing</span><span id="score"></span><div class="gain" id="gain"></div></div>
+<div class="breakdown"><div class="row hint"><span id="coverage"></span><span id="tests"></span></div><div class="track" id="track"></div><div class="metrics" id="metrics"></div></div></section>
+<div class="layout"><section>
+<div class="row"><h2>Command map</h2><input type="search" id="q" aria-label="Search by command, symbol or error" placeholder="Command or symbol"></div>
+<div id="filters" class="tools"></div>
+<div id="grid"></div><span class="hint" id="showing" aria-live="polite"></span>
+</section>
+<aside><section><h2>Loader blockers</h2><p>First error per blocked command. Select a cause to filter the map.</p><div id="blockers"></div></section>
+<section><h2>Reading the results</h2>
+<p><b>Passed</b> means every selected case matched the host. Checks compare exit status, stdout, stderr and file changes in temporary folders.</p>
+<p><b>Blocked</b> means loading failed. <b>Mismatch</b> means execution differed. <b>Unverified</b> covers missing tests or an inconclusive host run.</p>
+<p>Tests use the C locale and UTC. Each tile opens its commands and missing direct libc imports. Passing a sample does not imply full compatibility.</p></section></aside></div>
+</main>
+<dialog id="detail" aria-labelledby="title"><div class="row"><h2 id="title"></h2><button id="close">Close ×</button></div><div id="contents"></div></dialog>
+<script type="application/json" id="report">/*REPORT*/</script>
+<script>
+const el=id=>document.getElementById(id),report=JSON.parse(el("report").textContent),rows=report.rows;
+const labels={passed:"Passed",blocked:"Blocked",failed:"Mismatch",unverified:"Unverified",absent:"Absent"};
+const counts=Object.fromEntries(Object.keys(labels).map(s=>[s,rows.filter(r=>r.status===s).length]));
+const installed=rows.length-counts.absent, tests=rows.flatMap(r=>r.cases);
+const add=(parent,tag,text,cls="")=>{const n=document.createElement(tag);n.className=cls;if(text!==null)n.textContent=text;parent.append(n);return n};
+const dot=(node,s)=>add(node,"span",null,"dot "+s);
+const fmt=t=>new Date(t).toLocaleString("en-GB",{dateStyle:"medium",timeStyle:"short"});
+el("date").textContent="Run · "+fmt(report.generated);
+el("score").textContent=counts.passed;
+add(el("score"),"small"," / "+installed);
+el("coverage").textContent=(100*counts.passed/(installed||1)).toFixed(1)+"% of installed commands passed";
+el("tests").textContent=tests.filter(t=>t.status==="passed").length+" / "+tests.length+" executed cases matched";
+const changed=r=>r.previous && r.previous!==r.status;
+if(report.baseline){
+ const wins=rows.filter(r=>changed(r)&&r.status==="passed").length;
+ const losses=rows.filter(r=>changed(r)&&r.previous==="passed").length;
+ el("gain").textContent=wins+" new passes · "+losses+" lost";
+ el("gain").title="Compared with "+fmt(report.baseline);
+}
+let filter="all";
+const filterButtons={};
+function button(key,label){
+ const b=add(el("filters"),"button",label);
+ b.onclick=()=>{filter=key;el("q").value="";render()};
+ filterButtons[key]=b;
+}
+button("all","All "+rows.length);
+for(const [s,label] of Object.entries(labels)){
+ if(!counts[s]&&s==="absent")continue;
+ if(counts[s]&&s!=="absent")add(el("track"),"span",null,s).style.flex=counts[s];
+ const m=add(el("metrics"),"div",null,s);dot(m,s);add(m,"strong",counts[s]);add(m,"span",label,"hint");
+ button(s,label);
+}
+if(report.baseline)button("changed","Changed");
+const causes=new Map();
+for(const r of rows.filter(r=>r.status==="blocked")){
+ const cause=r.detail.replace(/^ld-iris: /,"").replace(/^unresolved symbol: /,"");
+ causes.set(cause,(causes.get(cause)||0)+1);
+}
+for(const [key,count] of [...causes].sort((a,b)=>b[1]-a[1])){
+ const b=add(el("blockers"),"button",null,"rank");add(b,"b",count);add(b,"span",key);
+ add(b,"i",null).style.width=100*count/counts.blocked+"%";
+ b.onclick=()=>{filter="blocked";el("q").value=key;render();el("q").focus()};
+}
+if(!causes.size)add(el("blockers"),"p","No loader errors recorded.");
+function detail(r){
+ el("title").textContent=r.name;
+ const box=el("contents");box.replaceChildren();
+ const status=add(box,"p",null);dot(status,r.status);
+ add(status,"b",labels[r.status]+(r.previous?" · Previously "+labels[r.previous]:""));
+ add(box,"p",r.detail);
+ if(r.required!==undefined){
+ add(box,"h3","Direct libc imports · "+(r.required-r.missing.length)+" / "+r.required+" matched");
+ add(box,"code",r.missing.join("  ")||"No missing direct versioned imports");
+ }
+ if(r.cases.length)add(box,"h3","Workloads");
+ for(const c of r.cases){
+ const block=add(box,"div",null,"test");dot(block,c.status);add(block,"code",c.command);
+ add(block,"small",labels[c.status]+" · Host exit "+(c.host??"—")+" · Iris exit "+(c.iris??"—")+" · "+c.input+" bytes on stdin");
+ if(c.status!=="passed")add(block,"p",c.detail);
+ }
+ if(r.name==="mktemp")add(box,"p","The test checks that the printed file or directory exists before normalizing the six random characters.");
+ if(r.name==="stty")add(box,"p","Tests run on a private pseudo-terminal and also compare the terminal settings after each command.");
+ if(r.name==="shred")add(box,"p","The zero pass runs only on a temporary fixture. This checks resulting bytes, not secure erasure.");
+ if(["timeout","stdbuf","env","nohup","nice","split"].includes(r.name))add(box,"p","The utility runs under Iris. External programs it starts use their own ELF interpreter.");
+ if(r.name==="yes")add(box,"p","Output is capped at 1 MiB. Both processes receive SIGXFSZ at the limit.");
+ el("detail").showModal();
+}
+function render(){
+ for(const [k,b] of Object.entries(filterButtons))b.setAttribute("aria-pressed",filter===k);
+ const q=el("q").value.toLowerCase().trim(),grid=el("grid");grid.replaceChildren();
+ for(const r of rows){
+ if(filter!=="all" && (filter==="changed"?!changed(r):filter!==r.status))continue;
+ if(![r.name,r.detail,...r.missing].join(" ").toLowerCase().includes(q))continue;
+ const b=add(grid,"button",null,"tile "+r.status);dot(b,r.status);add(b,"span",r.name);
+ b.title=r.name+" · "+labels[r.status]+" · "+r.detail;b.setAttribute("aria-label",b.title);b.onclick=()=>detail(r);
+ }
+ el("showing").textContent=grid.childElementCount+" of "+rows.length+" commands · Select a command for details";
+}
+el("q").oninput=render;el("close").onclick=()=>el("detail").close();
+el("download").onclick=()=>{
+ const url=URL.createObjectURL(new Blob([el("report").textContent],{type:"application/json"}));
+ const a=document.createElement("a");a.href=url;a.download="iris-coreutils.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+render();
+</script>
+</html>

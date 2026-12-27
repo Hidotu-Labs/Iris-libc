@@ -6,11 +6,50 @@
 #if defined(__GNUC__) || defined(__clang__)
 #include <stdatomic.h>
 #define IRIS_HAVE_AVX2 1
+#if defined(__linux__) && defined(__GNUC__) && !defined(__clang__) && !defined(IRIS_DISABLE_IFUNC)
+#define IRIS_HAVE_IFUNC 1
+#endif
 #endif
 #endif
 
-static int compare_bytes(const unsigned char *left, const unsigned char *right, size_t count)
+/* Big-endian integer order puts the earliest mismatch in the high bits.
+   The first and last loads overlap for non-power-of-two lengths, keeping
+   both loads inside the input even at a page boundary. */
+static inline uint64_t load_ordered_word(const unsigned char *p)
 {
+    uint64_t word;
+    __builtin_memcpy(&word, p, sizeof word);
+    return __builtin_bswap64(word);
+}
+
+/* 4..15 bytes */
+static inline int compare_short_words(const unsigned char *a, const unsigned char *b,
+    size_t count)
+{
+    if (count >= 8) {
+        uint64_t x = load_ordered_word(a), y = load_ordered_word(b);
+        if (x == y) {
+            x = load_ordered_word(a + (count - 8));
+            y = load_ordered_word(b + (count - 8));
+        }
+        return (x > y) - (x < y);
+    }
+    uint32_t x, y;
+    __builtin_memcpy(&x, a, 4);
+    __builtin_memcpy(&y, b, 4);
+    if (x == y) {
+        __builtin_memcpy(&x, a + (count - 4), 4);
+        __builtin_memcpy(&y, b + (count - 4), 4);
+    }
+    x = __builtin_bswap32(x);
+    y = __builtin_bswap32(y);
+    return (x > y) - (x < y);
+}
+
+/* Called only for the final 0..15 bytes. */
+static inline int compare_bytes(const unsigned char *left, const unsigned char *right, size_t count)
+{
+    if (count >= 4) return compare_short_words(left, right, count);
     for (size_t index = 0; index < count; index++) {
         if (left[index] != right[index]) {
             return (int)left[index] - (int)right[index];
@@ -451,6 +490,16 @@ static int detect_avx512(void)
         ((1U << 16) | (1U << 30) | (1U << 31));
 }
 
+#if defined(IRIS_HAVE_IFUNC)
+/* Hidden so IFUNC resolvers in other translation units can call it before
+   the dynamic loader has relocated the PLT. */
+__attribute__((visibility("hidden")))
+int __iris_detect_avx512(void)
+{
+    return detect_avx512();
+}
+#endif
+
 static atomic_int cached_avx512_support = ATOMIC_VAR_INIT(-1);
 
 static inline int cpu_has_avx512(void)
@@ -520,8 +569,11 @@ static void *copy_medium_avx2(unsigned char *output, const unsigned char *input,
 }
 
 /* 129..256 bytes: overlapping 64-byte loads, then stores. */
-__attribute__((aligned(64), target("avx512f,avx512bw,avx512vl")))
-static void *copy_medium_avx512(unsigned char *output, const unsigned char *input, size_t count)
+#if defined(IRIS_HAVE_IFUNC)
+__attribute__((always_inline))
+#endif
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+static inline void *copy_medium_avx512(unsigned char *output, const unsigned char *input, size_t count)
 {
     __m512i first = _mm512_loadu_si512((const void *)input);
     __m512i second = _mm512_loadu_si512((const void *)(input + 64));
@@ -564,18 +616,8 @@ static void *copy_avx512(unsigned char *output, const unsigned char *input, size
             return output;
         }
     }
-    if (count <= 256) {
-        __m512i first = _mm512_loadu_si512((const void *)input);
-        __m512i second = _mm512_loadu_si512((const void *)(input + 64));
-        __m512i penultimate = _mm512_loadu_si512((const void *)(input + count - 128));
-        __m512i last = _mm512_loadu_si512((const void *)(input + count - 64));
-
-        _mm512_storeu_si512((void *)output, first);
-        _mm512_storeu_si512((void *)(output + 64), second);
-        _mm512_storeu_si512((void *)(output + count - 128), penultimate);
-        _mm512_storeu_si512((void *)(output + count - 64), last);
-        return output;
-    }
+    if (count <= 256)
+        return copy_medium_avx512(output, input, count);
 
     /*
      * The final 256 bytes are loaded before anything is stored and written
@@ -692,12 +734,12 @@ static void *move_avx512(unsigned char *output, const unsigned char *input, size
         return output;
     }
 
-    size_t tail = (uintptr_t)(output + count) & 63U;
-    while (tail > 0) {
-        count--;
-        output[count] = input[count];
-        tail--;
-    }
+    /* Save both edges before overlapping stores can overwrite their source. */
+    size_t length = count;
+    __m512i head = _mm512_loadu_si512(input);
+    __m512i end = _mm512_loadu_si512(input + length - 64);
+    count -= (uintptr_t)(output + count) & 63U;
+#pragma GCC unroll 2
     while (count >= 256) {
         count -= 256;
         __m512i first = _mm512_loadu_si512((const void *)(input + count));
@@ -714,28 +756,8 @@ static void *move_avx512(unsigned char *output, const unsigned char *input, size
         __m512i value = _mm512_loadu_si512((const void *)(input + count));
         _mm512_store_si512((void *)(output + count), value);
     }
-    if (count >= 32) {
-        count -= 32;
-        __m256i value = _mm256_loadu_si256((const __m256i *)(input + count));
-        _mm256_storeu_si256((__m256i *)(output + count), value);
-    }
-    if (count >= 16) {
-        count -= 16;
-        __m128i value = _mm_loadu_si128((const __m128i *)(input + count));
-        _mm_storeu_si128((__m128i *)(output + count), value);
-    }
-    if (count >= 8) {
-        count -= 8;
-        uint64_t value;
-
-        __builtin_memcpy(&value, input + count, 8);
-        __builtin_memcpy(output + count, &value, 8);
-    }
-    while (count > 0) {
-        count--;
-        output[count] = input[count];
-    }
-
+    _mm512_storeu_si512(output, head);
+    _mm512_storeu_si512(output + length - 64, end);
     return output;
 }
 
@@ -1007,133 +1029,87 @@ static int compare_strings_avx2(const unsigned char *left, const unsigned char *
     }
 }
 
+#if defined(IRIS_HAVE_IFUNC)
+__attribute__((always_inline))
+#endif
 __attribute__((target("avx512f,avx512bw,avx512vl")))
-static int memcmp_short_avx512(const unsigned char *left,
+static inline int memcmp_short_avx512(const unsigned char *left,
     const unsigned char *right, size_t count)
 {
-    if (count <= 128) {
-        __m512i difference0 = _mm512_xor_si512(
-            _mm512_loadu_si512((const void *)left),
-            _mm512_loadu_si512((const void *)right));
-        __m512i difference1 = _mm512_xor_si512(
-            _mm512_loadu_si512((const void *)(left + count - 64)),
-            _mm512_loadu_si512((const void *)(right + count - 64)));
-        __m512i difference = _mm512_ternarylogic_epi32(difference0, difference1,
-            difference1, 0xfe);
-
-        if ((uint64_t)_mm512_test_epi8_mask(difference, difference) == 0) {
-            return 0;
-        }
-        uint64_t mismatch_mask = (uint64_t)_mm512_test_epi8_mask(difference0,
-            difference0);
-        size_t index;
-
-        if (mismatch_mask != 0) {
-            index = (size_t)__builtin_ctzll(mismatch_mask);
-        } else {
-            mismatch_mask = (uint64_t)_mm512_test_epi8_mask(difference1,
-                difference1);
-            index = count - 64 + (size_t)__builtin_ctzll(mismatch_mask);
-        }
-        return (int)left[index] - (int)right[index];
+    /* The first and last vectors cover 64..128 bytes. For longer
+       ranges fold in two inner vectors, preserving address order on
+       the cold mismatch path. */
+    __m512i first = _mm512_xor_si512(_mm512_loadu_si512(left), _mm512_loadu_si512(right));
+    __m512i last = _mm512_xor_si512(_mm512_loadu_si512(left + count - 64),
+        _mm512_loadu_si512(right + count - 64));
+    if (__builtin_expect(count > 128, 1)) {
+        first = _mm512_ternarylogic_epi32(_mm512_loadu_si512(left + 64),
+            _mm512_loadu_si512(right + 64), first, 0xbe);
+        last = _mm512_ternarylogic_epi32(_mm512_loadu_si512(left + count - 128),
+            _mm512_loadu_si512(right + count - 128), last, 0xbe);
     }
-
-    __m512i difference0 = _mm512_xor_si512(
-        _mm512_loadu_si512((const void *)left),
-        _mm512_loadu_si512((const void *)right));
-    __m512i difference1 = _mm512_xor_si512(
-        _mm512_loadu_si512((const void *)(left + 64)),
-        _mm512_loadu_si512((const void *)(right + 64)));
-    __m512i difference2 = _mm512_xor_si512(
-        _mm512_loadu_si512((const void *)(left + count - 128)),
-        _mm512_loadu_si512((const void *)(right + count - 128)));
-    __m512i difference3 = _mm512_xor_si512(
-        _mm512_loadu_si512((const void *)(left + count - 64)),
-        _mm512_loadu_si512((const void *)(right + count - 64)));
-    __m512i combined = _mm512_ternarylogic_epi32(difference0, difference1,
-        difference2, 0xfe);
-    __m512i difference = _mm512_ternarylogic_epi32(combined, difference3,
-        difference3, 0xfe);
-
-    if ((uint64_t)_mm512_test_epi8_mask(difference, difference) == 0) {
+    __m512i diff = _mm512_or_si512(first, last);
+    if (__builtin_expect(!_mm512_test_epi8_mask(diff, diff), 1))
         return 0;
+    size_t offset = 0;
+    if (count > 128 && !_mm512_test_epi8_mask(first, first))
+        offset = count - 128;
+    uint64_t mask = _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(left + offset),
+        _mm512_loadu_si512(right + offset));
+    if (!mask) {
+        offset += count > 128 ? 64 : count - 64;
+        mask = _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(left + offset),
+            _mm512_loadu_si512(right + offset));
     }
-    uint64_t mismatch_mask = (uint64_t)_mm512_test_epi8_mask(difference0,
-        difference0);
-
-    if (mismatch_mask != 0) {
-        size_t index = (size_t)__builtin_ctzll(mismatch_mask);
-        return (int)left[index] - (int)right[index];
-    }
-    mismatch_mask = (uint64_t)_mm512_test_epi8_mask(difference1, difference1);
-    if (mismatch_mask != 0) {
-        size_t index = 64 + (size_t)__builtin_ctzll(mismatch_mask);
-        return (int)left[index] - (int)right[index];
-    }
-    mismatch_mask = (uint64_t)_mm512_test_epi8_mask(difference2, difference2);
-    if (mismatch_mask != 0) {
-        size_t index = count - 128 + (size_t)__builtin_ctzll(mismatch_mask);
-        return (int)left[index] - (int)right[index];
-    }
-    mismatch_mask = (uint64_t)_mm512_test_epi8_mask(difference3, difference3);
-    {
-        size_t index = count - 64 + (size_t)__builtin_ctzll(mismatch_mask);
-        return (int)left[index] - (int)right[index];
-    }
-}
-
-__attribute__((target("avx512f,avx512bw,avx512vl"), always_inline))
-static inline int memcmp_mismatch_avx512(const unsigned char *left,
-    const unsigned char *right, __m512i difference)
-{
-    size_t index = (size_t)__builtin_ctzll(
-        (uint64_t)_mm512_test_epi8_mask(difference, difference));
-
-    return (int)left[index] - (int)right[index];
+    size_t i = offset + __builtin_ctzll(mask);
+    return (int)left[i] - (int)right[i];
 }
 
 /* count > 256 */
 __attribute__((target("avx512f,avx512bw,avx512vl")))
-static int memcmp_avx512(const unsigned char *left, const unsigned char *right, size_t count)
+static inline int memcmp_avx512(const unsigned char *left, const unsigned char *right, size_t count)
 {
-    const unsigned char *left_last = left + count - 256;
-    const unsigned char *right_last = right + count - 256;
-
-    for (; left < left_last; left += 256, right += 256) {
-        __m512i left0 = _mm512_loadu_si512((const void *)left);
-        __m512i right0 = _mm512_loadu_si512((const void *)right);
-        __m512i left1 = _mm512_loadu_si512((const void *)(left + 64));
-        __m512i right1 = _mm512_loadu_si512((const void *)(right + 64));
-        __m512i left2 = _mm512_loadu_si512((const void *)(left + 128));
-        __m512i right2 = _mm512_loadu_si512((const void *)(right + 128));
-        __m512i left3 = _mm512_loadu_si512((const void *)(left + 192));
-        __m512i right3 = _mm512_loadu_si512((const void *)(right + 192));
-        /* 0xbe: (a ^ b) | c */
-        __m512i diff01 = _mm512_ternarylogic_epi32(left0, right0,
-            _mm512_xor_si512(left1, right1), 0xbe);
-        __m512i diff23 = _mm512_ternarylogic_epi32(left2, right2,
-            _mm512_xor_si512(left3, right3), 0xbe);
-        __m512i combined = _mm512_or_si512(diff01, diff23);
-
-        if (__builtin_expect(_mm512_test_epi8_mask(combined, combined) != 0, 0)) {
-            __m512i difference0 = _mm512_xor_si512(left0, right0);
-            if (_mm512_test_epi8_mask(difference0, difference0) != 0) {
-                return memcmp_mismatch_avx512(left, right, difference0);
-            }
-            __m512i difference1 = _mm512_xor_si512(left1, right1);
-            if (_mm512_test_epi8_mask(difference1, difference1) != 0) {
-                return memcmp_mismatch_avx512(left + 64, right + 64, difference1);
-            }
-            __m512i difference2 = _mm512_xor_si512(left2, right2);
-            if (_mm512_test_epi8_mask(difference2, difference2) != 0) {
-                return memcmp_mismatch_avx512(left + 128, right + 128, difference2);
-            }
-            return memcmp_mismatch_avx512(left + 192, right + 192,
-                _mm512_xor_si512(left3, right3));
-        }
+    /* Test four independent lanes at a time. Unaligned addresses can
+       otherwise split every load across cache lines. */
+    while (count >= 128) {
+        __m256i x0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)left),
+            _mm256_loadu_si256((const __m256i *)right));
+        __m256i x1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(left + 32)),
+            _mm256_loadu_si256((const __m256i *)(right + 32)));
+        __m256i x2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(left + 64)),
+            _mm256_loadu_si256((const __m256i *)(right + 64)));
+        __m256i x3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(left + 96)),
+            _mm256_loadu_si256((const __m256i *)(right + 96)));
+        __m256i combined = _mm256_or_si256(_mm256_ternarylogic_epi32(x0, x1, x2, 0xfe), x3);
+        if (__builtin_expect(_mm256_test_epi8_mask(combined, combined) != 0, 0))
+            return memcmp_short_avx512(left, right, 128);
+        left += 128;
+        right += 128;
+        count -= 128;
     }
-    /* The last 256 bytes overlap bytes already known to be equal. */
-    return memcmp_short_avx512(left_last, right_last, 256);
+    if (!count)
+        return 0;
+    return memcmp_short_avx512(left - (128 - count), right - (128 - count), 128);
+}
+
+/* Return the index of the first NUL, or the full block size. The caller
+   guarantees that all four vectors are readable within the current page. */
+__attribute__((target("avx512f,avx512bw,avx512vl"), always_inline))
+static inline size_t first_zero_block(const unsigned char *p)
+{
+    __m512i a = _mm512_loadu_si512(p);
+    __m512i b = _mm512_loadu_si512(p + 64);
+    __m512i c = _mm512_loadu_si512(p + 128);
+    __m512i d = _mm512_loadu_si512(p + 192);
+    __m512i minimum = _mm512_min_epu8(_mm512_min_epu8(a, b), _mm512_min_epu8(c, d));
+    if (!_mm512_testn_epi8_mask(minimum, minimum)) return 256;
+    uint64_t zeros = _mm512_testn_epi8_mask(a, a);
+    if (zeros) return (size_t)__builtin_ctzll(zeros);
+    zeros = _mm512_testn_epi8_mask(b, b);
+    if (zeros) return 64 + (size_t)__builtin_ctzll(zeros);
+    zeros = _mm512_testn_epi8_mask(c, c);
+    if (zeros) return 128 + (size_t)__builtin_ctzll(zeros);
+    return 192 + (size_t)__builtin_ctzll(_mm512_testn_epi8_mask(d, d));
 }
 
 __attribute__((target("avx512f,avx512bw,avx512vl")))
@@ -1160,31 +1136,8 @@ static size_t strlen_avx512(const unsigned char *string)
     }
     /* 256-byte aligned blocks stay inside one page. */
     for (;; cursor += 256) {
-        __m512i first = _mm512_load_si512((const void *)cursor);
-        __m512i second = _mm512_load_si512((const void *)(cursor + 64));
-        __m512i third = _mm512_load_si512((const void *)(cursor + 128));
-        __m512i fourth = _mm512_load_si512((const void *)(cursor + 192));
-        __m512i minimum = _mm512_min_epu8(_mm512_min_epu8(first, second),
-            _mm512_min_epu8(third, fourth));
-
-        if ((uint64_t)_mm512_testn_epi8_mask(minimum, minimum) != 0) {
-            size_t offset = (size_t)(cursor - string);
-
-            zero_mask = (uint64_t)_mm512_testn_epi8_mask(first, first);
-            if (zero_mask != 0) {
-                return offset + (size_t)__builtin_ctzll(zero_mask);
-            }
-            zero_mask = (uint64_t)_mm512_testn_epi8_mask(second, second);
-            if (zero_mask != 0) {
-                return offset + 64 + (size_t)__builtin_ctzll(zero_mask);
-            }
-            zero_mask = (uint64_t)_mm512_testn_epi8_mask(third, third);
-            if (zero_mask != 0) {
-                return offset + 128 + (size_t)__builtin_ctzll(zero_mask);
-            }
-            zero_mask = (uint64_t)_mm512_testn_epi8_mask(fourth, fourth);
-            return offset + 192 + (size_t)__builtin_ctzll(zero_mask);
-        }
+        size_t index = first_zero_block(cursor);
+        if (index != 256) return (size_t)(cursor - string) + index;
     }
 }
 
@@ -1199,46 +1152,28 @@ __attribute__((target("avx512f,avx512bw,avx512vl"), always_inline))
 static inline int compare_block_avx512(const unsigned char *left,
     const unsigned char *right, size_t *stop_index)
 {
-    __m512i left0 = _mm512_loadu_si512((const void *)left);
-    __m512i left1 = _mm512_loadu_si512((const void *)(left + 64));
-    __m512i left2 = _mm512_loadu_si512((const void *)(left + 128));
-    __m512i left3 = _mm512_loadu_si512((const void *)(left + 192));
-    __m512i right0 = _mm512_loadu_si512((const void *)right);
-    __m512i right1 = _mm512_loadu_si512((const void *)(right + 64));
-    __m512i right2 = _mm512_loadu_si512((const void *)(right + 128));
-    __m512i right3 = _mm512_loadu_si512((const void *)(right + 192));
-    __m512i minimum = _mm512_min_epu8(_mm512_min_epu8(left0, left1),
-        _mm512_min_epu8(left2, left3));
-    /* 0xbe: (a ^ b) | c */
-    __m512i difference01 = _mm512_ternarylogic_epi32(left0, right0,
-        _mm512_xor_si512(left1, right1), 0xbe);
-    __m512i difference23 = _mm512_ternarylogic_epi32(left2, right2,
-        _mm512_xor_si512(left3, right3), 0xbe);
-    __m512i difference = _mm512_or_si512(difference01, difference23);
-    __mmask64 no_zero = _mm512_test_epi8_mask(minimum, minimum);
-    __mmask64 equal = _mm512_mask_testn_epi8_mask(no_zero, difference, difference);
-
-    if ((uint64_t)(equal + 1U) == 0) {
+    __m256i a = _mm256_loadu_si256((const __m256i *)left);
+    __m256i b = _mm256_loadu_si256((const __m256i *)(left + 32));
+    __m256i c = _mm256_loadu_si256((const __m256i *)(left + 64));
+    __m256i d = _mm256_loadu_si256((const __m256i *)(left + 96));
+    /* Reduce four lanes together. A zero in the minimum or a nonzero
+       XOR requires an ordered search for the first stopping byte. */
+    __m256i min = _mm256_min_epu8(_mm256_min_epu8(a, b), _mm256_min_epu8(c, d));
+    __m256i x = _mm256_xor_si256(a, _mm256_loadu_si256((const __m256i *)right));
+    __m256i y = _mm256_xor_si256(c, _mm256_loadu_si256((const __m256i *)(right + 64)));
+    /* x | (b ^ right) lets VPTERNLOG fold the last load into the instruction. */
+    x = _mm256_ternarylogic_epi32(x, b, _mm256_loadu_si256((const __m256i *)(right + 32)), 0xf6);
+    y = _mm256_ternarylogic_epi32(y, d, _mm256_loadu_si256((const __m256i *)(right + 96)), 0xf6);
+    __m256i diff = _mm256_or_si256(x, y);
+    if (_mm256_mask_testn_epi8_mask(_mm256_test_epi8_mask(min, min), diff, diff) == UINT32_MAX)
         return 0;
-    }
-    uint64_t stop_mask = string_chunk_stop_mask_avx512_64(left0, right0);
-
-    if (stop_mask != 0) {
-        *stop_index = (size_t)__builtin_ctzll(stop_mask);
-        return 1;
-    }
-    stop_mask = string_chunk_stop_mask_avx512_64(left1, right1);
-    if (stop_mask != 0) {
-        *stop_index = 64 + (size_t)__builtin_ctzll(stop_mask);
-        return 1;
-    }
-    stop_mask = string_chunk_stop_mask_avx512_64(left2, right2);
-    if (stop_mask != 0) {
-        *stop_index = 128 + (size_t)__builtin_ctzll(stop_mask);
-        return 1;
-    }
-    stop_mask = string_chunk_stop_mask_avx512_64(left3, right3);
-    *stop_index = 192 + (size_t)__builtin_ctzll(stop_mask);
+    uint64_t stop = string_chunk_stop_mask_avx512_64(_mm512_loadu_si512(left),
+        _mm512_loadu_si512(right));
+    if (stop)
+        *stop_index = __builtin_ctzll(stop);
+    else
+        *stop_index = 64 + __builtin_ctzll(string_chunk_stop_mask_avx512_64(
+            _mm512_loadu_si512(left + 64), _mm512_loadu_si512(right + 64)));
     return 1;
 }
 
@@ -1256,103 +1191,68 @@ static inline uint64_t low_bits_mask(size_t count)
 }
 
 /*
- * Main strcmp/strncmp loop, entered with at least 64 matching bytes before
- * `left + step` already checked; strcmp passes SIZE_MAX as the count.
- *
- * Only plain unaligned loads are used: near a page end the 64-byte window
- * ending exactly at the boundary is compared instead, whose leading bytes were
- * already checked. `left` is kept 64-byte aligned so its loads never split a
- * cache line.
+ * The initial comparison verified at least 64 bytes. The last window in
+ * each page may overlap that prefix or earlier matches, so it can end
+ * exactly at the boundary without a masked load. SIZE_MAX is unbounded.
  */
 __attribute__((target("avx512f,avx512bw,avx512vl"), always_inline))
 static inline int compare_strings_loop_avx512(const unsigned char *left,
     const unsigned char *right, size_t count, size_t step)
 {
-    uint64_t stop_mask;
-
+    left += step;
+    right += step;
+    if (count != SIZE_MAX) count -= step;
     for (;;) {
-        left += step;
-        right += step;
-        count -= step;
+        size_t room = 4096U - ((uintptr_t)left & 4095U);
+        size_t other = 4096U - ((uintptr_t)right & 4095U);
+        if (other < room) room = other;
+        if (count < room) room = count;
+        if (count != SIZE_MAX) count -= room;
 
-        size_t left_room = 4096U - ((uintptr_t)left & 4095U);
-        size_t right_room = 4096U - ((uintptr_t)right & 4095U);
-        size_t room = left_room < right_room ? left_room : right_room;
-
-        if (room > count) {
-            room = count;
+        if (room >= 256) {
+            size_t bytes = room & ~(size_t)255;
+            const unsigned char *end = left + bytes;
+            do {
+                size_t i;
+                if (__builtin_expect(compare_block_avx512(left, right, &i), 0))
+                    return (int)left[i] - (int)right[i];
+                if (__builtin_expect(compare_block_avx512(left + 128, right + 128, &i), 0))
+                    return (int)left[128 + i] - (int)right[128 + i];
+                left += 256;
+                right += 256;
+            } while (left < end);
+            room -= bytes;
         }
-        if (room >= 64) {
-            /* Every chunk below lies inside both pages and inside `count`. */
-            if (((uintptr_t)left & 63U) != 0) {
-                stop_mask = string_stop_mask_at_avx512(left, right);
-                if (stop_mask != 0) {
-                    size_t index = (size_t)__builtin_ctzll(stop_mask);
-                    return (int)left[index] - (int)right[index];
+        if (room >= 128) {
+            size_t i;
+            if (compare_block_avx512(left, right, &i))
+                return (int)left[i] - (int)right[i];
+            left += 128;
+            right += 128;
+            room -= 128;
+        }
+        if (room) {
+            if (room > 64) {
+                uint64_t stop = string_stop_mask_at_avx512(left, right);
+                if (stop) {
+                    size_t i = __builtin_ctzll(stop);
+                    return (int)left[i] - (int)right[i];
                 }
-                step = 64U - ((uintptr_t)left & 63U);
-                left += step;
-                right += step;
-                count -= step;
-                room -= step;
             }
-            if (room >= 256) {
-                size_t blocks = room & ~(size_t)255U;
-                const unsigned char *block_end = left + blocks;
-
-                do {
-                    size_t stop_index;
-
-                    if (__builtin_expect(compare_block_avx512(left, right, &stop_index), 0)) {
-                        return (int)left[stop_index] - (int)right[stop_index];
-                    }
-                    left += 256;
-                    right += 256;
-                } while (left < block_end);
-                count -= blocks;
-                room -= blocks;
-            }
-            if (room >= 64) {
-                size_t chunks = room & ~(size_t)63U;
-                const unsigned char *chunk_end = left + chunks;
-
-                do {
-                    stop_mask = string_stop_mask_at_avx512(left, right);
-                    if (__builtin_expect(stop_mask != 0, 0)) {
-                        size_t index = (size_t)__builtin_ctzll(stop_mask);
-                        return (int)left[index] - (int)right[index];
-                    }
-                    left += 64;
-                    right += 64;
-                } while (left < chunk_end);
-                count -= chunks;
-                room -= chunks;
+            left += room;
+            right += room;
+            uint64_t stop = string_stop_mask_at_avx512(left - 64, right - 64);
+            if (stop) {
+                size_t i = __builtin_ctzll(stop);
+                return (int)(left - 64)[i] - (int)(right - 64)[i];
             }
         }
-        if (room == 0) {
-            if (count == 0) {
-                return 0;
-            }
-            step = 0;
-            continue;
-        }
-
-        size_t back = 64U - room;
-
-        stop_mask = string_stop_mask_at_avx512(left - back, right - back);
-        if (stop_mask != 0) {
-            size_t index = (size_t)__builtin_ctzll(stop_mask);
-            return (int)left[index - back] - (int)right[index - back];
-        }
-        if (count <= room) {
-            return 0;
-        }
-        step = room;
+        if (!count) return 0;
     }
 }
 
 /*
- * A string starts within 352 bytes of a page end: compare with masked loads
+ * A string starts close to a page end: compare with masked loads
  * (which never fault on masked-off bytes) until 64 bytes are readable in
  * both, then check one plain chunk and continue in the main loop.
  */
@@ -1395,60 +1295,44 @@ static int compare_strings_page_start_avx512(const unsigned char *left,
     if (count <= 64) {
         return 0;
     }
-    return compare_strings_loop_avx512(left, right, count, 64U - ((uintptr_t)left & 63U));
+    return compare_strings_loop_avx512(left, right, count, 32U - ((uintptr_t)left & 31U));
 }
-
-#define STRING_HEAD_BYTES 352U
 
 __attribute__((target("avx512f,avx512bw,avx512vl"), always_inline))
 static inline int compare_strings_avx512_core(const unsigned char *left,
     const unsigned char *right, size_t count)
 {
-    size_t left_off = (uintptr_t)left & 4095U;
-    size_t right_off = (uintptr_t)right & 4095U;
-
-    if (__builtin_expect((left_off > right_off ? left_off : right_off) >
-            4096U - STRING_HEAD_BYTES, 0)) {
+    /* strcmp starts with a cheap short-string check. Both paths then
+       compare two full blocks before entering the page loop. */
+    const size_t prefix = count == SIZE_MAX ? 32 : 0;
+    const size_t head = prefix + 256;
+    if (__builtin_expect(((uintptr_t)left & 4095U) > 4096U - head ||
+                         ((uintptr_t)right & 4095U) > 4096U - head, 0)) {
         return compare_strings_page_start_avx512(left, right, count);
     }
-    /*
-     * Both strings have STRING_HEAD_BYTES readable bytes: check them in
-     * straight-line code, which is all that short strings need.
-     */
-    {
-        __m256i left_head = _mm256_loadu_si256((const __m256i *)left);
-        uint32_t head_stop = ~(uint32_t)_mm256_mask_cmpeq_epi8_mask(
-            _mm256_test_epi8_mask(left_head, left_head), left_head,
-            _mm256_loadu_si256((const __m256i *)right));
-
-        if (count < 32) {
-            head_stop &= (uint32_t)low_bits_mask(count);
+    if (prefix) {
+        __m256i a = _mm256_loadu_si256((const __m256i *)left);
+        __m256i b = _mm256_loadu_si256((const __m256i *)right);
+        unsigned diff = _mm256_cmpneq_epi8_mask(a, b);
+        unsigned zero = _mm256_testn_epi8_mask(a, a);
+        if (__builtin_expect(diff != 0, 0)) {
+            size_t i = __builtin_ctz(diff | zero);
+            return (int)left[i] - (int)right[i];
         }
-        if (head_stop != 0) {
-            size_t index = (size_t)__builtin_ctz(head_stop);
-            return (int)left[index] - (int)right[index];
-        }
-        if (count <= 32) {
-            return 0;
-        }
+        if (__builtin_expect(zero != 0, 1)) return 0;
     }
-    for (size_t offset = 32; offset < STRING_HEAD_BYTES; offset += 64) {
-        uint64_t stop_mask = string_stop_mask_at_avx512(left + offset, right + offset);
-
-        if (count < offset + 64) {
-            stop_mask &= low_bits_mask(count - offset);
+#pragma GCC unroll 2
+    for (size_t offset = prefix; offset < head; offset += 128) {
+        size_t index;
+        if (__builtin_expect(compare_block_avx512(left + offset, right + offset, &index), 0)) {
+            size_t i = offset + index;
+            return i < count ? (int)left[i] - (int)right[i] : 0;
         }
-        if (stop_mask != 0) {
-            size_t index = offset + (size_t)__builtin_ctzll(stop_mask);
-            return (int)left[index] - (int)right[index];
-        }
-        if (count <= offset + 64) {
-            return 0;
-        }
+        if (count <= offset + 128) return 0;
     }
-    /* Advance at most the checked bytes, leaving `left` 64-byte aligned. */
+    /* Recheck up to 31 bytes to align the first stream for the loop. */
     return compare_strings_loop_avx512(left, right, count,
-        STRING_HEAD_BYTES - ((uintptr_t)(left + STRING_HEAD_BYTES) & 63U));
+        head - ((uintptr_t)left & 31U));
 }
 
 __attribute__((target("avx512f,avx512bw,avx512vl")))
@@ -1469,6 +1353,7 @@ static int compare_n_strings_avx512(const unsigned char *left, const unsigned ch
 
 #if defined(__x86_64__)
 #if defined(IRIS_HAVE_AVX2)
+#if !defined(IRIS_HAVE_IFUNC)
 static atomic_int cached_avx512_fast = ATOMIC_VAR_INIT(-1);
 
 __attribute__((noinline))
@@ -1488,9 +1373,6 @@ static void *memcpy_fallback(unsigned char *output, const unsigned char *input, 
     return copy_sse2(output, input, count);
 }
 #endif
-
-#if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__) && !defined(__clang__)
-#define IRIS_HAVE_IFUNC 1
 #endif
 
 #if defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2)
@@ -1500,19 +1382,19 @@ static void *memcpy_ifunc_avx512(void *restrict destination, const void *restric
     unsigned char *output = destination;
     const unsigned char *input = source;
 
-    if (count <= 64) {
-        if (count == 16) {
-            __m128i value = _mm_loadu_si128((const __m128i *)input);
-            _mm_storeu_si128((__m128i *)output, value);
-            return destination;
-        }
+    if (count <= 32) {
         if (count < 16) {
             copy_tiny(output, input, count);
             return destination;
         }
-        copy_small(output, input, count);
+        __m128i first = _mm_loadu_si128((const __m128i *)input);
+        __m128i last = _mm_loadu_si128((const __m128i *)(input + count - 16));
+        _mm_storeu_si128((__m128i *)output, first);
+        _mm_storeu_si128((__m128i *)(output + count - 16), last);
         return destination;
     }
+    if (count > 128 && count <= 256)
+        return copy_medium_avx512(output, input, count);
     return copy_avx512(output, input, count);
 }
 
@@ -1569,38 +1451,33 @@ static void *memset_ifunc_avx512(void *destination, int value, size_t count)
 __attribute__((aligned(64), target("avx512f,avx512bw,avx512vl")))
 static int memcmp_ifunc_avx512(const void *left, const void *right, size_t count)
 {
-    if (count == 16) {
-        __m128i left_chunk = _mm_loadu_si128((const __m128i *)left);
-        __m128i right_chunk = _mm_loadu_si128((const __m128i *)right);
-        unsigned int equal_mask = (unsigned int)_mm_movemask_epi8(
-            _mm_cmpeq_epi8(left_chunk, right_chunk));
-
-        if (__builtin_expect(equal_mask == 0xffffU, 1)) {
+    if (__builtin_expect(count < 64, 1)) {
+        __mmask64 lanes = low_bits_mask(count);
+        __m512i a = _mm512_maskz_loadu_epi8(lanes, left);
+        __m512i b = _mm512_maskz_loadu_epi8(lanes, right);
+        uint64_t diff = _mm512_cmpneq_epi8_mask(a, b);
+        if (__builtin_expect(!diff, 1))
             return 0;
+        /* Sort keys often differ in the first word. Comparing it directly
+           avoids waiting for the mask to select two byte addresses. */
+        if (count >= 8) {
+            uint64_t x = load_ordered_word(left), y = load_ordered_word(right);
+            if (x != y) return x > y ? 1 : -1;
+        } else if (count >= 4) {
+            return compare_short_words(left, right, count);
         }
-        size_t index = (size_t)__builtin_ctz((~equal_mask) & 0xffffU);
-        return (int)((const unsigned char *)left)[index] -
-            (int)((const unsigned char *)right)[index];
+        size_t i = __builtin_ctzll(diff);
+        return (int)((const unsigned char *)left)[i] - (int)((const unsigned char *)right)[i];
     }
-    if (count >= 64) {
-        if (count <= 256) {
-            return memcmp_short_avx512((const unsigned char *)left,
-                (const unsigned char *)right, count);
-        }
-        return memcmp_avx512((const unsigned char *)left,
-            (const unsigned char *)right, count);
-    }
-    if (count > 16) {
-        return memcmp_sse2(left, right, count);
-    }
-    return compare_bytes(left, right, count);
+    if (__builtin_expect(count <= 256, 1))
+        return memcmp_short_avx512(left, right, count);
+    return memcmp_avx512(left, right, count);
 }
+#endif
 
-static void *memcpy_non_avx512(void *restrict destination, const void *restrict source, size_t count)
-#else
+#if !(defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2))
 __attribute__((aligned(64)))
 void *memcpy(void *restrict destination, const void *restrict source, size_t count)
-#endif
 {
     unsigned char *output = destination;
     const unsigned char *input = source;
@@ -1634,11 +1511,7 @@ void *memcpy(void *restrict destination, const void *restrict source, size_t cou
 #endif
 }
 
-#if defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2)
-static void *memmove_non_avx512(void *destination, const void *source, size_t count)
-#else
 void *memmove(void *destination, const void *source, size_t count)
-#endif
 {
     unsigned char *output = destination;
     const unsigned char *input = source;
@@ -1670,12 +1543,8 @@ void *memmove(void *destination, const void *source, size_t count)
     return move_sse2(output, input, count);
 }
 
-#if defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2)
-static void *memset_non_avx512(void *destination, int value, size_t count)
-#else
 __attribute__((aligned(64)))
 void *memset(void *destination, int value, size_t count)
-#endif
 {
     unsigned char *output = destination;
     unsigned char byte = (unsigned char)value;
@@ -1710,12 +1579,8 @@ void *memset(void *destination, int value, size_t count)
     return set_sse2(destination, value, count);
 }
 
-#if defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2)
-static int memcmp_non_avx512(const void *left, const void *right, size_t count)
-#else
 __attribute__((aligned(64)))
 int memcmp(const void *left, const void *right, size_t count)
-#endif
 {
     if (count == 16) {
         __m128i left_chunk = _mm_loadu_si128((const __m128i *)left);
@@ -1751,23 +1616,228 @@ int memcmp(const void *left, const void *right, size_t count)
     }
     return compare_bytes(left, right, count);
 }
+#endif
 
 #if defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2)
+__attribute__((aligned(64), target("avx2")))
+static void *memcpy_ifunc_avx2(void *restrict destination, const void *restrict source, size_t count)
+{
+    unsigned char *output = destination;
+    const unsigned char *input = source;
+
+    if (count <= 64) {
+        if (count == 16) {
+            __m128i value = _mm_loadu_si128((const __m128i *)input);
+            _mm_storeu_si128((__m128i *)output, value);
+            return destination;
+        }
+        if (count < 16) {
+            copy_tiny(output, input, count);
+            return destination;
+        }
+        copy_small(output, input, count);
+        return destination;
+    }
+    if (count <= 256 && count > 128) {
+        return copy_medium_avx2(output, input, count);
+    }
+    return copy_avx2(output, input, count);
+}
+
+__attribute__((aligned(64)))
+static void *memcpy_ifunc_sse2(void *restrict destination, const void *restrict source, size_t count)
+{
+    unsigned char *output = destination;
+    const unsigned char *input = source;
+
+    if (count <= 64) {
+        if (count == 16) {
+            __m128i value = _mm_loadu_si128((const __m128i *)input);
+            _mm_storeu_si128((__m128i *)output, value);
+            return destination;
+        }
+        if (count < 16) {
+            copy_tiny(output, input, count);
+            return destination;
+        }
+        copy_small(output, input, count);
+        return destination;
+    }
+    return copy_sse2(output, input, count);
+}
+
+__attribute__((aligned(64), target("avx2")))
+static void *memmove_ifunc_avx2(void *destination, const void *source, size_t count)
+{
+    unsigned char *output = destination;
+    const unsigned char *input = source;
+
+    if (count == 0 || output == input) {
+        return destination;
+    }
+    if (count == 16) {
+        __m128i value = _mm_loadu_si128((const __m128i *)input);
+        _mm_storeu_si128((__m128i *)output, value);
+        return destination;
+    }
+    if (count < 16) {
+        copy_tiny(output, input, count);
+        return destination;
+    }
+    if (count <= 64) {
+        copy_small(output, input, count);
+        return destination;
+    }
+    return move_avx2(output, input, count);
+}
+
+__attribute__((aligned(64)))
+static void *memmove_ifunc_sse2(void *destination, const void *source, size_t count)
+{
+    unsigned char *output = destination;
+    const unsigned char *input = source;
+
+    if (count == 0 || output == input) {
+        return destination;
+    }
+    if (count == 16) {
+        __m128i value = _mm_loadu_si128((const __m128i *)input);
+        _mm_storeu_si128((__m128i *)output, value);
+        return destination;
+    }
+    if (count < 16) {
+        copy_tiny(output, input, count);
+        return destination;
+    }
+    if (count <= 64) {
+        copy_small(output, input, count);
+        return destination;
+    }
+    return move_sse2(output, input, count);
+}
+
+__attribute__((aligned(64), target("avx2")))
+static void *memset_ifunc_avx2(void *destination, int value, size_t count)
+{
+    unsigned char *output = destination;
+    unsigned char byte = (unsigned char)value;
+
+    if (count <= 64) {
+        if (count == 16) {
+            __m128i chunk = _mm_set1_epi8((char)byte);
+            _mm_storeu_si128((__m128i *)output, chunk);
+            return destination;
+        }
+        if (count < 16) {
+            set_tiny(output, byte, count);
+            return destination;
+        }
+        set_small(output, byte, count);
+        return destination;
+    }
+    if (__builtin_expect(count <= 256, 1)) {
+        return set_medium_avx2(destination, value, count);
+    }
+    return set_avx2(destination, value, count);
+}
+
+__attribute__((aligned(64)))
+static void *memset_ifunc_sse2(void *destination, int value, size_t count)
+{
+    unsigned char *output = destination;
+    unsigned char byte = (unsigned char)value;
+
+    if (count <= 64) {
+        if (count == 16) {
+            __m128i chunk = _mm_set1_epi8((char)byte);
+            _mm_storeu_si128((__m128i *)output, chunk);
+            return destination;
+        }
+        if (count < 16) {
+            set_tiny(output, byte, count);
+            return destination;
+        }
+        set_small(output, byte, count);
+        return destination;
+    }
+    return set_sse2(destination, value, count);
+}
+
+__attribute__((aligned(64), target("avx2")))
+static int memcmp_ifunc_avx2(const void *left, const void *right, size_t count)
+{
+    if (count == 16) {
+        __m128i left_chunk = _mm_loadu_si128((const __m128i *)left);
+        __m128i right_chunk = _mm_loadu_si128((const __m128i *)right);
+        unsigned int equal_mask = (unsigned int)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(left_chunk, right_chunk));
+
+        if (__builtin_expect(equal_mask == 0xffffU, 1)) {
+            return 0;
+        }
+        size_t index = (size_t)__builtin_ctz((~equal_mask) & 0xffffU);
+        return (int)((const unsigned char *)left)[index] -
+            (int)((const unsigned char *)right)[index];
+    }
+    if (count >= 64) {
+        return memcmp_avx2((const unsigned char *)left,
+            (const unsigned char *)right, count);
+    }
+    if (count > 16) {
+        return memcmp_sse2(left, right, count);
+    }
+    return compare_bytes(left, right, count);
+}
+
+__attribute__((aligned(64)))
+static int memcmp_ifunc_sse2(const void *left, const void *right, size_t count)
+{
+    if (count == 16) {
+        __m128i left_chunk = _mm_loadu_si128((const __m128i *)left);
+        __m128i right_chunk = _mm_loadu_si128((const __m128i *)right);
+        unsigned int equal_mask = (unsigned int)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(left_chunk, right_chunk));
+
+        if (__builtin_expect(equal_mask == 0xffffU, 1)) {
+            return 0;
+        }
+        size_t index = (size_t)__builtin_ctz((~equal_mask) & 0xffffU);
+        return (int)((const unsigned char *)left)[index] -
+            (int)((const unsigned char *)right)[index];
+    }
+    if (count > 16) {
+        return memcmp_sse2(left, right, count);
+    }
+    return compare_bytes(left, right, count);
+}
+
 static void *(*resolve_memcpy(void))(void *restrict, const void *restrict, size_t)
 {
-    return detect_avx512() ? memcpy_ifunc_avx512 : memcpy_non_avx512;
+    if (detect_avx512()) {
+        return memcpy_ifunc_avx512;
+    }
+    return detect_avx2() ? memcpy_ifunc_avx2 : memcpy_ifunc_sse2;
 }
 static void *(*resolve_memmove(void))(void *, const void *, size_t)
 {
-    return detect_avx512() ? memmove_ifunc_avx512 : memmove_non_avx512;
+    if (detect_avx512()) {
+        return memmove_ifunc_avx512;
+    }
+    return detect_avx2() ? memmove_ifunc_avx2 : memmove_ifunc_sse2;
 }
 static void *(*resolve_memset(void))(void *, int, size_t)
 {
-    return detect_avx512() ? memset_ifunc_avx512 : memset_non_avx512;
+    if (detect_avx512()) {
+        return memset_ifunc_avx512;
+    }
+    return detect_avx2() ? memset_ifunc_avx2 : memset_ifunc_sse2;
 }
 static int (*resolve_memcmp(void))(const void *, const void *, size_t)
 {
-    return detect_avx512() ? memcmp_ifunc_avx512 : memcmp_non_avx512;
+    if (detect_avx512()) {
+        return memcmp_ifunc_avx512;
+    }
+    return detect_avx2() ? memcmp_ifunc_avx2 : memcmp_ifunc_sse2;
 }
 
 void *memcpy(void *restrict destination, const void *restrict source, size_t count)
@@ -2018,7 +2088,7 @@ static char *strrchr_avx2_window(const char *string, unsigned char target)
 }
 #endif
 
-#if defined(IRIS_HAVE_AVX2)
+#if defined(IRIS_HAVE_AVX2) && !defined(IRIS_HAVE_IFUNC)
 __attribute__((aligned(64), target("avx512f,avx512bw,avx512vl")))
 static char *strrchr_avx512_window(const char *string, unsigned char target)
 {
@@ -2063,30 +2133,20 @@ static char *strrchr_ifunc_avx512(const char *string, int character)
 __attribute__((aligned(64), target("avx512f,avx512bw,avx512vl")))
 static void *memchr_ifunc_avx512(const void *memory, int character, size_t count)
 {
-    const unsigned char *bytes = (const unsigned char *)memory;
-    unsigned char target = (unsigned char)character;
-
-    if (count >= 16 && count <= 32) {
-        const __m128i target_vector = _mm_set1_epi8((char)target);
-        unsigned int head = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
-            _mm_loadu_si128((const __m128i *)bytes), target_vector));
-        unsigned int tail = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
-            _mm_loadu_si128((const __m128i *)(bytes + count - 16)), target_vector));
-        unsigned int mask = head | (tail << (count - 16));
-
-        return mask != 0 ? (void *)(bytes + __builtin_ctz(mask)) : NULL;
+    if (__builtin_expect(count == 16, 1)) {
+        __m128i v = _mm_loadu_si128((const __m128i *)memory);
+        unsigned mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(character)));
+        if (__builtin_expect(!mask, 0))
+            return NULL;
+        return (void *)((const unsigned char *)memory + __builtin_ctz(mask));
     }
-    if (count >= 64) {
-        return memchr_avx512(bytes, target, count);
-    }
-    return memchr_sse2(bytes, target, count);
+    return memchr_avx512(memory, (unsigned char)character, count);
 }
+#endif
 
-static char *strrchr_non_avx512(const char *string, int character)
-#else
+#if !(defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2))
 __attribute__((aligned(64)))
 char *strrchr(const char *string, int character)
-#endif
 {
     unsigned char target = (unsigned char)character;
 
@@ -2101,12 +2161,8 @@ char *strrchr(const char *string, int character)
     return strrchr_aligned(string, target);
 }
 
-#if defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2)
-static void *memchr_non_avx512(const void *memory, int character, size_t count)
-#else
 __attribute__((aligned(64)))
 void *memchr(const void *memory, int character, size_t count)
-#endif
 {
     const unsigned char *bytes = (const unsigned char *)memory;
     unsigned char target = (unsigned char)character;
@@ -2134,15 +2190,75 @@ void *memchr(const void *memory, int character, size_t count)
 #endif
     return memchr_sse2(bytes, target, count);
 }
+#endif
 
 #if defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2)
+__attribute__((aligned(64), target("avx2")))
+static char *strrchr_ifunc_avx2(const char *string, int character)
+{
+    return strrchr_avx2_window(string, (unsigned char)character);
+}
+
+__attribute__((aligned(64)))
+static char *strrchr_ifunc_sse2(const char *string, int character)
+{
+    return strrchr_aligned(string, (unsigned char)character);
+}
+
+__attribute__((aligned(64), target("avx2")))
+static void *memchr_ifunc_avx2(const void *memory, int character, size_t count)
+{
+    const unsigned char *bytes = (const unsigned char *)memory;
+    unsigned char target = (unsigned char)character;
+
+    if (count >= 16 && count <= 32) {
+        const __m128i target_vector = _mm_set1_epi8((char)target);
+        unsigned int head = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
+            _mm_loadu_si128((const __m128i *)bytes), target_vector));
+        unsigned int tail = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
+            _mm_loadu_si128((const __m128i *)(bytes + count - 16)), target_vector));
+        unsigned int mask = head | (tail << (count - 16));
+
+        return mask != 0 ? (void *)(bytes + __builtin_ctz(mask)) : NULL;
+    }
+    if (count >= 64) {
+        return memchr_avx2(bytes, target, count);
+    }
+    return memchr_sse2(bytes, target, count);
+}
+
+__attribute__((aligned(64)))
+static void *memchr_ifunc_sse2(const void *memory, int character, size_t count)
+{
+    const unsigned char *bytes = (const unsigned char *)memory;
+    unsigned char target = (unsigned char)character;
+
+    if (count >= 16 && count <= 32) {
+        const __m128i target_vector = _mm_set1_epi8((char)target);
+        unsigned int head = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
+            _mm_loadu_si128((const __m128i *)bytes), target_vector));
+        unsigned int tail = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
+            _mm_loadu_si128((const __m128i *)(bytes + count - 16)), target_vector));
+        unsigned int mask = head | (tail << (count - 16));
+
+        return mask != 0 ? (void *)(bytes + __builtin_ctz(mask)) : NULL;
+    }
+    return memchr_sse2(bytes, target, count);
+}
+
 static char *(*resolve_strrchr(void))(const char *, int)
 {
-    return detect_avx512() ? strrchr_ifunc_avx512 : strrchr_non_avx512;
+    if (detect_avx512()) {
+        return strrchr_ifunc_avx512;
+    }
+    return detect_avx2() ? strrchr_ifunc_avx2 : strrchr_ifunc_sse2;
 }
 static void *(*resolve_memchr(void))(const void *, int, size_t)
 {
-    return detect_avx512() ? memchr_ifunc_avx512 : memchr_non_avx512;
+    if (detect_avx512()) {
+        return memchr_ifunc_avx512;
+    }
+    return detect_avx2() ? memchr_ifunc_avx2 : memchr_ifunc_sse2;
 }
 
 char *strrchr(const char *string, int character)
@@ -2152,6 +2268,50 @@ void *memchr(const void *memory, int character, size_t count)
 
 __attribute__((aligned(64), target("avx512f,avx512bw,avx512vl")))
 static size_t strlen_ifunc_avx512(const char *string)
+{
+    const unsigned char *bytes = (const unsigned char *)string;
+    if (__builtin_expect(((uintptr_t)bytes & 4095U) <= 4096U - 64U, 1)) {
+        __m512i first = _mm512_loadu_si512(bytes);
+        uint64_t zeros = _mm512_testn_epi8_mask(first, first);
+        if (zeros) return (size_t)__builtin_ctzll(zeros);
+        if (((uintptr_t)bytes & 4095U) <= 4096U - 320U) {
+            size_t index = first_zero_block(bytes + 64);
+            if (index != 256) return 64 + index;
+            return 320 + strlen_avx512(bytes + 320);
+        }
+        return 64 + strlen_avx512(bytes + 64);
+    }
+    return strlen_avx512(bytes);
+}
+
+__attribute__((aligned(64), target("avx512f,avx512bw,avx512vl")))
+static int strcmp_ifunc_avx512(const char *left, const char *right)
+{
+    return compare_strings_avx512((const unsigned char *)left, (const unsigned char *)right);
+}
+
+__attribute__((aligned(64), target("avx512f,avx512bw,avx512vl")))
+static int strncmp_ifunc_avx512(const char *left, const char *right, size_t count)
+{
+    if (__builtin_expect(count <= 32, 1)) {
+        if (!count)
+            return 0;
+        if (__builtin_expect((((uintptr_t)left | (uintptr_t)right) & 4095U) > 4096U - 32U, 0))
+            return compare_strings_page_start_avx512((const unsigned char *)left,
+                (const unsigned char *)right, count);
+        __m256i a = _mm256_loadu_si256((const __m256i *)left);
+        __m256i b = _mm256_loadu_si256((const __m256i *)right);
+        unsigned diff = _mm256_cmpneq_epi8_mask(a, b);
+        if (__builtin_expect(!diff, 1))
+            return 0;
+        size_t i = __builtin_ctz(diff | _mm256_testn_epi8_mask(a, a));
+        return i < count ? (int)(unsigned char)left[i] - (int)(unsigned char)right[i] : 0;
+    }
+    return compare_n_strings_avx512((const unsigned char *)left, (const unsigned char *)right, count);
+}
+
+__attribute__((aligned(64), target("avx2")))
+static size_t strlen_ifunc_avx2(const char *string)
 {
     const unsigned char *bytes = (const unsigned char *)string;
     if (__builtin_expect(((uintptr_t)bytes & 4095U) <= 4096U - 32U, 1)) {
@@ -2165,11 +2325,29 @@ static size_t strlen_ifunc_avx512(const char *string)
             return (size_t)__builtin_ctz(zero_mask);
         }
     }
-    return strlen_avx512(bytes);
+    return strlen_avx2(bytes);
 }
 
-__attribute__((aligned(64), target("avx512f,avx512bw,avx512vl")))
-static int strcmp_ifunc_avx512(const char *left, const char *right)
+__attribute__((aligned(64)))
+static size_t strlen_ifunc_sse2(const char *string)
+{
+    const unsigned char *bytes = (const unsigned char *)string;
+    if (__builtin_expect(((uintptr_t)bytes & 4095U) <= 4096U - 32U, 1)) {
+        const __m128i zero = _mm_setzero_si128();
+        unsigned int zero_mask = (unsigned int)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)bytes), zero)) |
+            ((unsigned int)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(bytes + 16)), zero)) << 16);
+
+        if (zero_mask != 0) {
+            return (size_t)__builtin_ctz(zero_mask);
+        }
+    }
+    return strlen_sse2(bytes);
+}
+
+__attribute__((aligned(64), target("avx2")))
+static int strcmp_ifunc_avx2(const char *left, const char *right)
 {
     const unsigned char *left_bytes = (const unsigned char *)left;
     const unsigned char *right_bytes = (const unsigned char *)right;
@@ -2187,11 +2365,33 @@ static int strcmp_ifunc_avx512(const char *left, const char *right)
             return (int)left_bytes[index] - (int)right_bytes[index];
         }
     }
-    return compare_strings_avx512(left_bytes, right_bytes);
+    return compare_strings_avx2(left_bytes, right_bytes, SIZE_MAX, 0);
 }
 
-__attribute__((aligned(64), target("avx512f,avx512bw,avx512vl")))
-static int strncmp_ifunc_avx512(const char *left, const char *right, size_t count)
+__attribute__((aligned(64)))
+static int strcmp_ifunc_sse2(const char *left, const char *right)
+{
+    const unsigned char *left_bytes = (const unsigned char *)left;
+    const unsigned char *right_bytes = (const unsigned char *)right;
+
+    if ((((uintptr_t)left_bytes & 4095U) <= 4096U - 32U) &
+            (((uintptr_t)right_bytes & 4095U) <= 4096U - 32U)) {
+        unsigned int stop_mask = string_chunk_stop_mask(
+            _mm_loadu_si128((const __m128i *)left_bytes),
+            _mm_loadu_si128((const __m128i *)right_bytes)) |
+            (string_chunk_stop_mask(_mm_loadu_si128((const __m128i *)(left_bytes + 16)),
+            _mm_loadu_si128((const __m128i *)(right_bytes + 16))) << 16);
+
+        if (stop_mask != 0) {
+            size_t index = (size_t)__builtin_ctz(stop_mask);
+            return (int)left_bytes[index] - (int)right_bytes[index];
+        }
+    }
+    return compare_strings_sse2(left_bytes, right_bytes, SIZE_MAX, 0);
+}
+
+__attribute__((aligned(64), target("avx2")))
+static int strncmp_ifunc_avx2(const char *left, const char *right, size_t count)
 {
     const unsigned char *left_bytes = (const unsigned char *)left;
     const unsigned char *right_bytes = (const unsigned char *)right;
@@ -2226,39 +2426,68 @@ static int strncmp_ifunc_avx512(const char *left, const char *right, size_t coun
         }
         return 0;
     }
-    return compare_n_strings_avx512(left_bytes, right_bytes, count);
+    return compare_strings_avx2(left_bytes, right_bytes, count, 1);
 }
 
-__attribute__((noinline))
-static size_t strlen_generic(const unsigned char *bytes);
-__attribute__((noinline))
-static int strcmp_generic(const unsigned char *left_bytes, const unsigned char *right_bytes);
-__attribute__((noinline))
-static int strncmp_generic(const char *left, const char *right, size_t count);
+__attribute__((aligned(64)))
+static int strncmp_ifunc_sse2(const char *left, const char *right, size_t count)
+{
+    const unsigned char *left_bytes = (const unsigned char *)left;
+    const unsigned char *right_bytes = (const unsigned char *)right;
 
-static size_t strlen_non_avx512(const char *string)
-{
-    return strlen_generic((const unsigned char *)string);
+    if (count == 0) {
+        return 0;
+    }
+    uintptr_t page_offsets = ((uintptr_t)left_bytes | (uintptr_t)right_bytes) & 4095U;
+    if (count <= 16 && page_offsets <= 4096U - 16U) {
+        __m128i left_chunk = _mm_loadu_si128((const __m128i *)left_bytes);
+        __m128i right_chunk = _mm_loadu_si128((const __m128i *)right_bytes);
+        unsigned int stop_mask = string_chunk_stop_mask(left_chunk, right_chunk);
+        if (stop_mask == 0) {
+            return 0;
+        }
+        size_t index = (size_t)__builtin_ctz(stop_mask);
+        return index < count ? (int)left_bytes[index] - (int)right_bytes[index] : 0;
+    }
+    if (count <= 32 && page_offsets <= 4096U - 32U) {
+        unsigned int stop_mask = string_chunk_stop_mask(
+            _mm_loadu_si128((const __m128i *)left_bytes),
+            _mm_loadu_si128((const __m128i *)right_bytes)) |
+            (string_chunk_stop_mask(_mm_loadu_si128((const __m128i *)(left_bytes + 16)),
+            _mm_loadu_si128((const __m128i *)(right_bytes + 16))) << 16);
+
+        if (count < 32) {
+            stop_mask &= (1U << count) - 1U;
+        }
+        if (stop_mask != 0) {
+            size_t index = (size_t)__builtin_ctz(stop_mask);
+            return (int)left_bytes[index] - (int)right_bytes[index];
+        }
+        return 0;
+    }
+    return compare_strings_sse2(left_bytes, right_bytes, count, 1);
 }
-static int strcmp_non_avx512(const char *left, const char *right)
-{
-    return strcmp_generic((const unsigned char *)left, (const unsigned char *)right);
-}
-static int strncmp_non_avx512(const char *left, const char *right, size_t count)
-{
-    return strncmp_generic(left, right, count);
-}
+
 static size_t (*resolve_strlen(void))(const char *)
 {
-    return detect_avx512() ? strlen_ifunc_avx512 : strlen_non_avx512;
+    if (detect_avx512()) {
+        return strlen_ifunc_avx512;
+    }
+    return detect_avx2() ? strlen_ifunc_avx2 : strlen_ifunc_sse2;
 }
 static int (*resolve_strcmp(void))(const char *, const char *)
 {
-    return detect_avx512() ? strcmp_ifunc_avx512 : strcmp_non_avx512;
+    if (detect_avx512()) {
+        return strcmp_ifunc_avx512;
+    }
+    return detect_avx2() ? strcmp_ifunc_avx2 : strcmp_ifunc_sse2;
 }
 static int (*resolve_strncmp(void))(const char *, const char *, size_t)
 {
-    return detect_avx512() ? strncmp_ifunc_avx512 : strncmp_non_avx512;
+    if (detect_avx512()) {
+        return strncmp_ifunc_avx512;
+    }
+    return detect_avx2() ? strncmp_ifunc_avx2 : strncmp_ifunc_sse2;
 }
 
 size_t strlen(const char *string) __attribute__((ifunc("resolve_strlen")));
@@ -2267,6 +2496,7 @@ int strcoll(const char *left, const char *right) __attribute__((ifunc("resolve_s
 int strncmp(const char *left, const char *right, size_t count) __attribute__((ifunc("resolve_strncmp")));
 #endif
 
+#if !(defined(IRIS_HAVE_IFUNC) && defined(IRIS_HAVE_AVX2))
 __attribute__((noinline))
 static size_t strlen_generic(const unsigned char *bytes)
 {
@@ -2490,5 +2720,6 @@ int strncmp(const char *left, const char *right, size_t count)
 #endif
     return strncmp_generic(left, right, count);
 }
+#endif
 #endif
 #endif

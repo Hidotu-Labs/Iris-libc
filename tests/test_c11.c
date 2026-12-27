@@ -105,6 +105,7 @@ int main(void)
         return 14;
     }
     if (!approx_equal(fmod(5.3, 2.0), 1.3, 1e-12) ||
+        fmod(-1.25, 1.5) != -1.25 || fmod(1.5, -1.25) != 0.25 ||
         fmod(0x1p100, 3.0) != 1.0 ||
         fmod(0x1p-1022, 0x0.0000000000003p-1022) != 0x1p-1074 ||
         !signbit(fmod(-4.0, 2.0)) ||

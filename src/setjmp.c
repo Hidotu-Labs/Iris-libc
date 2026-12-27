@@ -81,3 +81,45 @@ __attribute__((naked)) _Noreturn void longjmp(jmp_buf environment, int value)
         "ret\n");
 }
 #endif
+
+#ifdef IRIS_SHARED
+__attribute__((naked, returns_twice)) int _setjmp(jmp_buf env)
+{
+    (void)env;
+    __asm__ volatile("movl $0, 64(%rdi)\n\tjmp setjmp");
+}
+/* glibc x86-64 sigjmp_buf appends a flag at 64 and a mask at 72.
+   Save the caller's stack in setjmp via a tail jump. */
+__attribute__((naked, returns_twice)) int __sigsetjmp(void *env, int save)
+{
+    (void)env;
+    (void)save;
+    __asm__ volatile(
+        "movl $0, 64(%rdi)\n"
+        "testl %esi, %esi\n"
+        "jz setjmp\n"
+        "pushq %rdi\n"
+        "leaq 72(%rdi), %rdx\n"
+        "xorl %esi, %esi\n"
+        "xorl %edi, %edi\n"
+        "movl $8, %r10d\n"
+        "movl $14, %eax\n" /* rt_sigprocmask */
+        "syscall\n"
+        "popq %rdi\n"
+        "testq %rax, %rax\n"
+        "sete 64(%rdi)\n"
+        "jmp setjmp");
+}
+
+#include <signal.h>
+#include <stdlib.h>
+_Noreturn void __longjmp_chk(void *env, int value)
+{
+    uintptr_t sp;
+    __asm__ volatile("movq %%rsp,%0" : "=r"(sp));
+    if (((uintptr_t *)env)[6] < sp) abort();
+    if (*(int *)((char *)env+64))
+        sigprocmask(SIG_SETMASK, (const sigset_t *)((char *)env+72), NULL);
+    longjmp(env, value);
+}
+#endif

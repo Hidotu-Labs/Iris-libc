@@ -1,6 +1,7 @@
 #define IRIS_TIME_IMPLEMENTATION
 
 #include <errno.h>
+#include "syscall_result.h"
 #include <elf.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -19,6 +20,7 @@
 #define IRIS_SYS_UNLINKAT 263
 #define IRIS_SYS_LSEEK 8
 #define IRIS_SYS_GETPID 39
+#define IRIS_SYS_GETRANDOM 318
 #define IRIS_SYS_IOCTL 16
 #define IRIS_SYS_FTRUNCATE 77
 #define IRIS_SYS_RT_SIGACTION 13
@@ -26,61 +28,7 @@
 #define IRIS_SYS_EXIT_GROUP 231
 #define IRIS_SYS_OPENAT 257
 
-static long linux_syscall0(long number)
-{
-    long result;
-
-    __asm__ volatile("syscall"
-        : "=a"(result)
-        : "a"(number)
-        : "rcx", "r11", "memory");
-    return result;
-}
-
-static long linux_syscall1(long number, long first)
-{
-    long result;
-
-    __asm__ volatile("syscall"
-        : "=a"(result)
-        : "a"(number), "D"(first)
-        : "rcx", "r11", "memory");
-    return result;
-}
-
-static long linux_syscall2(long number, long first, long second)
-{
-    long result;
-
-    __asm__ volatile("syscall"
-        : "=a"(result)
-        : "a"(number), "D"(first), "S"(second)
-        : "rcx", "r11", "memory");
-    return result;
-}
-
-static long linux_syscall3(long number, long first, long second, long third)
-{
-    long result;
-
-    __asm__ volatile("syscall"
-        : "=a"(result)
-        : "a"(number), "D"(first), "S"(second), "d"(third)
-        : "rcx", "r11", "memory");
-    return result;
-}
-
-static long linux_syscall4(long number, long first, long second, long third, long fourth)
-{
-    long result;
-    register long fourth_argument __asm__("r10") = fourth;
-
-    __asm__ volatile("syscall"
-        : "=a"(result)
-        : "a"(number), "D"(first), "S"(second), "d"(third), "r"(fourth_argument)
-        : "rcx", "r11", "memory");
-    return result;
-}
+#include "linux_x86_64_syscall.h"
 #elif defined(__linux__) && defined(__aarch64__)
 #define IRIS_SYS_READ 63
 #define IRIS_SYS_WRITE 64
@@ -90,6 +38,7 @@ static long linux_syscall4(long number, long first, long second, long third, lon
 #define IRIS_SYS_LSEEK 62
 #define IRIS_SYS_EXIT_GROUP 94
 #define IRIS_SYS_GETPID 172
+#define IRIS_SYS_GETRANDOM 278
 #define IRIS_SYS_IOCTL 29
 #define IRIS_SYS_FTRUNCATE 46
 #define IRIS_SYS_RT_SIGACTION 134
@@ -188,6 +137,9 @@ __attribute__((naked)) static void iris_signal_restorer(void)
 typedef time_t (*vdso_time_function)(time_t *timer);
 
 static time_t iris_time_syscall_impl(time_t *timer);
+#ifdef IRIS_SHARED
+__attribute__((visibility("hidden")))
+#endif
 vdso_time_function __iris_time_dispatch = iris_time_syscall_impl;
 
 static int vdso_name_matches(const char *name, const char *target)
@@ -353,29 +305,18 @@ int __iris_init_vdso(uintptr_t image_address)
     return 0;
 }
 
-__attribute__((noinline, cold))
-static long syscall_error(long result)
-{
-    errno = (int)-result;
-    return -1;
-}
-
-static inline long syscall_result(long result)
-{
-    if (__builtin_expect((unsigned long)result >= (unsigned long)-4095L, 0)) {
-        return syscall_error(result);
-    }
-    return result;
-}
-
 ssize_t read(int file_descriptor, void *buffer, size_t count)
 {
+    if (__builtin_expect(file_descriptor < 0, 0))
+        return syscall_error(-EBADF);
     return (ssize_t)syscall_result(linux_syscall3(IRIS_SYS_READ,
         file_descriptor, (long)buffer, (long)count));
 }
 
 ssize_t write(int file_descriptor, const void *buffer, size_t count)
 {
+    if (__builtin_expect(file_descriptor < 0, 0))
+        return syscall_error(-EBADF);
     return (ssize_t)syscall_result(linux_syscall3(IRIS_SYS_WRITE,
         file_descriptor, (long)buffer, (long)count));
 }
@@ -403,10 +344,20 @@ int rename(const char *old_path, const char *new_path)
         -100, (long)old_path, -100, (long)new_path));
 }
 
-int mkstemp(char *template_path)
+/* Amortize the kernel call across temporary names. The single-threaded
+   runtime discards inherited candidates in the child after fork. */
+static uint64_t temp_candidates[32];
+static size_t temp_available;
+
+void __iris_reset_temp_candidates(void)
 {
-    static uint32_t sequence;
-    static const char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    temp_available = 0;
+}
+
+static int create_temporary(char *template_path, int flags)
+{
+    static const char alphabet[] =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-";
     size_t length;
 
     if (template_path == NULL) {
@@ -420,15 +371,24 @@ int mkstemp(char *template_path)
     }
 
     for (unsigned int attempt = 0; attempt < 128; attempt++) {
-        uint32_t value = ++sequence ^ (uint32_t)getpid() ^
-            (uint32_t)(attempt * 0x9e3779b9U);
-        for (size_t index = 0; index < 6; index++) {
-            value ^= value << 13;
-            value ^= value >> 17;
-            value ^= value << 5;
-            template_path[length - 6 + index] = alphabet[value % 36U];
+        if (!temp_available) {
+            long n;
+            do {
+                n = linux_syscall3(IRIS_SYS_GETRANDOM, (long)temp_candidates,
+                    sizeof temp_candidates, 0);
+            } while (n == -EINTR);
+            if (n < (long)sizeof(temp_candidates[0])) {
+                errno = n < 0 ? (int)-n : EIO;
+                return -1;
+            }
+            temp_available = (size_t)n / sizeof(temp_candidates[0]);
         }
-        int descriptor = open(template_path, O_RDWR | O_CREAT | O_EXCL, 0600);
+        uint64_t value = temp_candidates[--temp_available];
+        for (size_t index = 0; index < 6; index++) {
+            template_path[length - 6 + index] = alphabet[value & 63U];
+            value >>= 6;
+        }
+        int descriptor = open(template_path, O_RDWR | O_CREAT | O_EXCL | flags, 0600);
         if (descriptor >= 0 || errno != EEXIST) {
             return descriptor;
         }
@@ -437,10 +397,19 @@ int mkstemp(char *template_path)
     return -1;
 }
 
+int mkstemp(char *path) { return create_temporary(path, 0); }
+
+#ifdef IRIS_SHARED
+int mkostemp(char *path, int flags)
+{
+    return create_temporary(path, flags & ~O_ACCMODE);
+}
+#endif
+
 int open(const char *path, int flags, ...)
 {
     mode_t mode = 0;
-    if ((flags & O_CREAT) != 0) {
+    if ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) {
         va_list arguments;
         va_start(arguments, flags);
         mode = (mode_t)va_arg(arguments, int);
@@ -476,6 +445,8 @@ int ftruncate(int file_descriptor, off_t length)
 
 int ioctl(int file_descriptor, unsigned long request, ...)
 {
+    if (__builtin_expect(file_descriptor < 0, 0))
+        return (int)syscall_error(-EBADF);
     va_list arguments;
     va_start(arguments, request);
     void *argument = va_arg(arguments, void *);
@@ -514,3 +485,69 @@ sighandler_t signal(int signal_number, sighandler_t handler)
         signal_number, (long)&action, (long)&previous, sizeof(unsigned long)));
     return result < 0 ? SIG_ERR : previous.handler;
 }
+#ifdef IRIS_SHARED
+extern __typeof__(open) open64 __attribute__((alias("open")));
+#endif
+
+#if defined(__x86_64__) && !defined(IRIS_BENCH_UNISTD)
+int sigemptyset(sigset_t *set)
+{
+    *set = (sigset_t){0};
+    return 0;
+}
+
+static int valid_signal(int sig)
+{
+    if (sig > 0 && sig <= 64)
+        return 1;
+    errno = EINVAL;
+    return 0;
+}
+
+int sigaddset(sigset_t *set, int sig)
+{
+    if (!valid_signal(sig))
+        return -1;
+    set->words[0] |= 1UL << (sig - 1);
+    return 0;
+}
+
+int sigismember(const sigset_t *set, int sig)
+{
+    if (!valid_signal(sig))
+        return -1;
+    return (set->words[0] >> (sig - 1)) & 1;
+}
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *old)
+{
+    unsigned long prev;
+    long r = syscall_result(linux_syscall4(14, how, (long)set, old ? (long)&prev : 0, sizeof prev));
+    if (!r && old) {
+        sigemptyset(old);
+        old->words[0] = prev;
+    }
+    return r;
+}
+
+int sigaction(int sig, const struct sigaction *action, struct sigaction *old)
+{
+    struct iris_kernel_sigaction in, out;
+    if (action) {
+        in.handler = action->sa_handler;
+        in.flags = (unsigned)action->sa_flags | 0x04000000u;
+        in.restorer = iris_signal_restorer;
+        in.mask = action->sa_mask.words[0];
+    }
+    long r = syscall_result(linux_syscall4(IRIS_SYS_RT_SIGACTION, sig,
+        action ? (long)&in : 0, old ? (long)&out : 0, sizeof(unsigned long)));
+    if (!r && old) {
+        old->sa_handler = out.handler;
+        old->sa_flags = out.flags;
+        old->sa_restorer = out.restorer;
+        sigemptyset(&old->sa_mask);
+        old->sa_mask.words[0] = out.mask;
+    }
+    return r;
+}
+#endif

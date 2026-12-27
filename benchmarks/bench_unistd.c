@@ -77,7 +77,6 @@ typedef int (*close_function)(int);
 typedef int (*open_function)(const char *, int, ...);
 typedef off_t (*lseek_function)(int, off_t, int);
 typedef int (*ftruncate_function)(int, off_t);
-typedef int (*ioctl_function)(int, unsigned long, ...);
 typedef time_t (*time_function)(time_t *);
 typedef int (*mprotect_function)(void *, size_t, int);
 typedef int (*isatty_function)(int);
@@ -301,7 +300,7 @@ static double time_ftruncate(size_t iterations, ftruncate_function function,
     return elapsed_nanoseconds(start, end) / (double)iterations;
 }
 
-static double time_ioctl_error(size_t iterations, ioctl_function function)
+static double time_ioctl_error(size_t iterations, int use_iris)
 {
     struct timespec start;
     struct timespec end;
@@ -310,7 +309,9 @@ static double time_ioctl_error(size_t iterations, ioctl_function function)
 
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (size_t index = 0; index < iterations; index++) {
-        errors += function(-1, TIOCGWINSZ, &window_size) == -1;
+        int result = use_iris ? iris_ioctl(-1, TIOCGWINSZ, &window_size)
+                              : ioctl(-1, TIOCGWINSZ, &window_size);
+        errors += result == -1;
     }
     clock_gettime(CLOCK_MONOTONIC, &end);
     benchmark_sink += errors;
@@ -454,12 +455,12 @@ static double time_iris_ftruncate(size_t iterations)
 
 static double time_host_ioctl(size_t iterations)
 {
-    return time_ioctl_error(iterations, ioctl);
+    return time_ioctl_error(iterations, 0);
 }
 
 static double time_iris_ioctl(size_t iterations)
 {
-    return time_ioctl_error(iterations, iris_ioctl);
+    return time_ioctl_error(iterations, 1);
 }
 
 static double time_host_time(size_t iterations)

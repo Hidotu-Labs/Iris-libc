@@ -104,6 +104,18 @@ int main(int argc, char **argv, char **envp)
         return 9;
     }
 
+    errno = 0;
+    if (strtoul("18446744073709551616xyz", &end, 10) != ULONG_MAX ||
+        errno != ERANGE || strcmp(end, "xyz") != 0)
+        return 49;
+    errno = 0;
+    if (strtoul("-0x8000000000000000", &end, 0) != (1UL << 63) ||
+        errno || *end != '\0')
+        return 50;
+    const char *nodigits = "   -!";
+    if (strtoul(nodigits, &end, 0) != 0 || end != nodigits)
+        return 51;
+
     int values[] = { 9, -3, 7, 1, 5, 0, -8, 4, 2, 6 };
     size_t count = sizeof(values) / sizeof(values[0]);
     qsort(values, count, sizeof(values[0]), compare_ints);
@@ -239,6 +251,12 @@ int main(int argc, char **argv, char **envp)
         return 21;
     }
 
+    char byte = 0;
+    errno = 0;
+    if (read(-1, &byte, 1) != -1 || errno != EBADF) return 71;
+    errno = 0;
+    if (write(-1, &byte, 1) != -1 || errno != EBADF) return 72;
+
     struct winsize window_size;
     struct termios terminal_settings;
     errno = 0;
@@ -303,5 +321,5 @@ int main(int argc, char **argv, char **envp)
         atexit(set_exit_handler_state) != 0) {
         return 29;
     }
-    exit(21);
+    return 21;
 }

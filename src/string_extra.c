@@ -5,6 +5,10 @@
 
 #if defined(__x86_64__)
 #include <immintrin.h>
+#if defined(__linux__) && defined(__GNUC__) && !defined(__clang__) && !defined(IRIS_DISABLE_IFUNC)
+#define IRIS_HAVE_IFUNC 1
+extern int __iris_detect_avx512(void) __attribute__((visibility("hidden")));
+#endif
 
 /* A 16-byte load starting here cannot cross a page boundary. */
 static inline int load16_in_page(const void *address)
@@ -86,8 +90,12 @@ static size_t bounded_length(const char *string, size_t count)
     return index;
 }
 
+#ifdef IRIS_HAVE_IFUNC
+static char *strcpy_generic(char *restrict destination, const char *restrict source)
+#else
 __attribute__((aligned(64)))
 char *strcpy(char *restrict destination, const char *restrict source)
+#endif
 {
     char *result = destination;
 
@@ -240,8 +248,12 @@ char *strncpy(char *restrict destination, const char *restrict source, size_t co
     return destination;
 }
 
+#ifdef IRIS_HAVE_IFUNC
+static char *strcat_generic(char *restrict destination, const char *restrict source)
+#else
 __attribute__((aligned(64)))
 char *strcat(char *restrict destination, const char *restrict source)
+#endif
 {
 #if defined(__x86_64__)
     /* Short strings: one vector each for the destination end and the source. */
@@ -263,6 +275,56 @@ char *strcat(char *restrict destination, const char *restrict source)
     strcpy(destination + bounded_length(destination, SIZE_MAX), source);
     return destination;
 }
+
+#ifdef IRIS_HAVE_IFUNC
+/* Stop stores at the first NUL. Fall back at page edges where a full
+   source vector could cross into an unmapped page. */
+__attribute__((target("avx512f,avx512bw,avx512vl"), aligned(64)))
+static char *strcpy_avx512(char *restrict dest, const char *restrict src)
+{
+    if (__builtin_expect(((uintptr_t)src & 4095U) <= 4096U - 32U, 1)) {
+        __m256i chunk = _mm256_loadu_si256((const __m256i *)src);
+        unsigned zeros = _mm256_testn_epi8_mask(chunk, chunk);
+        if (__builtin_expect(zeros != 0, 1)) {
+            _mm256_mask_storeu_epi8(dest, zeros ^ (zeros - 1), chunk);
+            return dest;
+        }
+        _mm256_storeu_si256((__m256i *)dest, chunk);
+        strcpy_generic(dest + 32, src + 32);
+        return dest;
+    }
+    return strcpy_generic(dest, src);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl"), aligned(64)))
+static char *strcat_avx512(char *restrict dest, const char *restrict src)
+{
+    if ((((uintptr_t)dest | (uintptr_t)src) & 4095U) <= 4096U - 16U) {
+        __m128i prefix = _mm_loadu_si128((const __m128i *)dest);
+        __m128i suffix = _mm_loadu_si128((const __m128i *)src);
+        unsigned end = _mm_testn_epi8_mask(prefix, prefix);
+        unsigned zeros = _mm_testn_epi8_mask(suffix, suffix);
+        if (end && zeros) {
+            _mm_mask_storeu_epi8(dest + __builtin_ctz(end), zeros ^ (zeros - 1), suffix);
+            return dest;
+        }
+    }
+    return strcat_generic(dest, src);
+}
+
+static char *(*resolve_strcpy(void))(char *, const char *)
+{
+    return __iris_detect_avx512() ? strcpy_avx512 : strcpy_generic;
+}
+
+static char *(*resolve_strcat(void))(char *, const char *)
+{
+    return __iris_detect_avx512() ? strcat_avx512 : strcat_generic;
+}
+
+char *strcpy(char *restrict, const char *restrict) __attribute__((ifunc("resolve_strcpy")));
+char *strcat(char *restrict, const char *restrict) __attribute__((ifunc("resolve_strcat")));
+#endif
 
 __attribute__((aligned(64)))
 char *strncat(char *restrict destination, const char *restrict source, size_t count)
@@ -405,10 +467,16 @@ static inline unsigned int sse42_members(__m128i chunk, __m128i set)
     return (unsigned int)_mm_cvtsi128_si32(mask) & 0xffffU;
 }
 
+static size_t strspn_generic(const char *string, const char *accept);
+
 __attribute__((target("sse4.2")))
 static size_t strspn_sse42(const char *string, const char *accept)
 {
+    if (__builtin_expect(!load16_in_page(accept), 0))
+        return strspn_generic(string, accept);
     __m128i set = _mm_loadu_si128((const __m128i *)accept);
+    if (__builtin_expect(!chunk_zero_mask(set), 0))
+        return strspn_generic(string, accept);
     size_t index = 0;
 
     for (;;) {
@@ -420,12 +488,11 @@ static size_t strspn_sse42(const char *string, const char *accept)
             continue;
         }
         __m128i chunk = _mm_loadu_si128((const __m128i *)(string + index));
-        /* The terminator is never a member, so it ends the span too. */
-        unsigned int stops = ~sse42_members(chunk, set) & 0xffffU;
-
-        if (stops != 0) {
-            return index + (size_t)__builtin_ctz(stops);
-        }
+        /* Negative polarity includes the first NUL as a nonmember. */
+        unsigned stop = _mm_cmpistri(set, chunk,
+            _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ANY | _SIDD_NEGATIVE_POLARITY);
+        if (stop < 16U)
+            return index + stop;
         index += 16U;
     }
 }
@@ -454,49 +521,33 @@ static size_t strcspn_sse42(const char *string, const char *reject)
     }
 }
 
+static char *strpbrk_generic(const char *string, const char *accept);
+
 __attribute__((target("sse4.2")))
 static char *strpbrk_sse42(const char *string, const char *accept)
 {
+    if (__builtin_expect(!load16_in_page(accept), 0))
+        return strpbrk_generic(string, accept);
     __m128i set = _mm_loadu_si128((const __m128i *)accept);
-    size_t index = 0;
-
-    for (;;) {
-        if (!load16_in_page(string + index)) {
-            if (string[index] == '\0') {
-                return NULL;
-            }
-            if (string_contains_char(accept, string[index])) {
-                return (char *)(string + index);
-            }
-            index++;
-            continue;
-        }
-        __m128i chunk = _mm_loadu_si128((const __m128i *)(string + index));
-        /* Index of the first member of the chunk, or 16 when there is none. */
-        unsigned int member = (unsigned int)_mm_cmpistri(set, chunk,
-            _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ANY | _SIDD_LEAST_SIGNIFICANT);
-        unsigned int terminator = (chunk_zero_mask(chunk) | 0x10000U);
-        unsigned int nul = (unsigned int)__builtin_ctz(terminator);
-
-        if (member < nul) {
-            return (char *)(string + index + member);
-        }
-        if (nul < 16U) {
+    if (__builtin_expect(!chunk_zero_mask(set), 0))
+        return strpbrk_generic(string, accept);
+    for (; load16_in_page(string); string += 16) {
+        __m128i chunk = _mm_loadu_si128((const __m128i *)string);
+        /* PCMPISTRI ignores bytes after either implicit terminator. */
+        unsigned member = _mm_cmpistri(set, chunk, _SIDD_UBYTE_OPS |
+            _SIDD_CMP_EQUAL_ANY | _SIDD_LEAST_SIGNIFICANT);
+        if (__builtin_expect(member < 16U, 1))
+            return (char *)string + member;
+        if (chunk_zero_mask(chunk))
             return NULL;
-        }
-        index += 16U;
     }
+    return strpbrk_generic(string, accept);
 }
 #endif
 
-__attribute__((aligned(64)))
-char *strpbrk(const char *string, const char *accept)
+__attribute__((noinline))
+static char *strpbrk_generic(const char *string, const char *accept)
 {
-#if defined(IRIS_HAVE_SSE42)
-    if (sse42_set_usable(accept)) {
-        return strpbrk_sse42(string, accept);
-    }
-#endif
     if (string[0] == '\0') {
         return NULL;
     }
@@ -514,17 +565,27 @@ char *strpbrk(const char *string, const char *accept)
     return NULL;
 }
 
-__attribute__((aligned(64)))
-size_t strspn(const char *string, const char *accept)
+#ifdef IRIS_HAVE_IFUNC
+static char *(*resolve_strpbrk(void))(const char *, const char *)
 {
-    if (string[0] == '\0' || !string_contains_char(accept, string[0])) {
-        return 0;
-    }
+    return detect_sse42() ? strpbrk_sse42 : strpbrk_generic;
+}
+char *strpbrk(const char *, const char *) __attribute__((ifunc("resolve_strpbrk")));
+#else
+__attribute__((aligned(64)))
+char *strpbrk(const char *string, const char *accept)
+{
 #if defined(IRIS_HAVE_SSE42)
-    if (sse42_set_usable(accept)) {
-        return strspn_sse42(string, accept);
-    }
+    if (cpu_has_sse42())
+        return strpbrk_sse42(string, accept);
 #endif
+    return strpbrk_generic(string, accept);
+}
+#endif
+
+__attribute__((noinline))
+static size_t strspn_generic(const char *string, const char *accept)
+{
     uint64_t set[4];
     size_t length = 0;
 
@@ -534,6 +595,29 @@ size_t strspn(const char *string, const char *accept)
     }
     return length;
 }
+
+#ifdef IRIS_HAVE_IFUNC
+static size_t (*resolve_strspn(void))(const char *, const char *)
+{
+    return detect_sse42() ? strspn_sse42 : strspn_generic;
+}
+size_t strspn(const char *, const char *) __attribute__((ifunc("resolve_strspn")));
+#else
+__attribute__((aligned(64)))
+size_t strspn(const char *string, const char *accept)
+{
+    if (string[0] == '\0' || !string_contains_char(accept, string[0])) {
+        return 0;
+    }
+#if defined(IRIS_HAVE_SSE42)
+    if (cpu_has_sse42()) {
+        return strspn_sse42(string, accept);
+    }
+#endif
+    return strspn_generic(string, accept);
+}
+
+#endif
 
 __attribute__((aligned(64)))
 size_t strcspn(const char *string, const char *reject)
@@ -556,7 +640,11 @@ size_t strcspn(const char *string, const char *reject)
     return length;
 }
 
+#ifdef IRIS_HAVE_IFUNC
+static char *strchr_generic(const char *string, int character)
+#else
 char *strchr(const char *string, int character)
+#endif
 {
     unsigned char target = (unsigned char)character;
 
@@ -600,6 +688,36 @@ char *strchr(const char *string, int character)
     }
 #endif
 }
+
+#ifdef IRIS_HAVE_IFUNC
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+static char *strchr_avx512(const char *string, int character)
+{
+    const __m256i target = _mm256_set1_epi8((char)character);
+    if (((uintptr_t)string & 4095U) > 4096U - 32U)
+        return strchr_generic(string, character);
+
+    for (;;) {
+        __m256i bytes = _mm256_loadu_si256((const __m256i *)string);
+        /* A byte can be skipped only if it is nonzero and differs from target. */
+        __mmask32 nonzero = _mm256_test_epi8_mask(bytes, bytes);
+        unsigned int skip = _mm256_mask_cmpneq_epi8_mask(nonzero, bytes, target);
+        if (~skip) {
+            string += __builtin_ctz(~skip);
+            return (unsigned char)*string == (unsigned char)character ? (char *)string : NULL;
+        }
+        /* Aligned loads after the first cannot cross a page boundary. */
+        string += 32U - ((uintptr_t)string & 31U);
+    }
+}
+
+static char *(*resolve_strchr(void))(const char *, int)
+{
+    return __iris_detect_avx512() ? strchr_avx512 : strchr_generic;
+}
+
+char *strchr(const char *, int) __attribute__((ifunc("resolve_strchr")));
+#endif
 
 char *strstr(const char *string, const char *substring)
 {

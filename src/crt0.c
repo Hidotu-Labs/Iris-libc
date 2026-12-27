@@ -1,5 +1,5 @@
 #include <stdint.h>
-#include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 extern int main(int argc, char **argv, char **envp);
@@ -105,8 +105,7 @@ _Noreturn void _start_c(long *stack)
     }
     int status = main(argc, argv, envp);
 
-    fflush(NULL);
-    _exit(status);
+    exit(status);
 }
 
 #if defined(__linux__) && defined(__x86_64__)

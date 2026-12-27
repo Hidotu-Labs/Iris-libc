@@ -27,8 +27,15 @@ enum stream_flags {
 };
 
 struct iris_FILE {
+#ifdef IRIS_SHARED
+    /* Keep glibc inline getc/putc pointers empty so the slow paths run. */
+    unsigned int flags; /* EOF and error bits match _IO_FILE. */
+    void *io_pointers[13];
+#endif
     int file_descriptor;
+#ifndef IRIS_SHARED
     unsigned int flags;
+#endif
     size_t buffer_length;
     size_t buffer_position;
     unsigned char pushback_character;
@@ -161,6 +168,8 @@ static int parse_fopen_mode(const char *mode, int *open_flags_out,
     for (size_t mode_index = 1; mode[mode_index] != '\0'; mode_index++) {
         if (mode[mode_index] == '+' && !update) {
             update = 1;
+        } else if (mode[mode_index] == 'e') {
+            flags |= O_CLOEXEC;
         } else if (mode[mode_index] == 'b' && !binary) {
             binary = 1;
         } else {
@@ -751,8 +760,8 @@ int ungetc(int character, FILE *stream)
 
 static inline size_t newline_offset(const unsigned char *buffer, size_t length);
 
-ssize_t __iris_getline_impl(char **restrict line, size_t *restrict capacity,
-    FILE *restrict stream, void *(*allocate)(size_t),
+ssize_t __iris_getdelim_impl(char **restrict line, size_t *restrict capacity,
+    unsigned char delimiter, FILE *restrict stream, void *(*allocate)(size_t),
     void *(*resize)(void *, size_t))
 {
     if (line == NULL || capacity == NULL || !stream_active(stream) ||
@@ -762,7 +771,13 @@ ssize_t __iris_getline_impl(char **restrict line, size_t *restrict capacity,
         return -1;
     }
 
-    if (*line == NULL || *capacity == 0) {
+    if (*line && *capacity < 2) {
+        char *p = resize(*line, 128);
+        if (!p) { errno = ENOMEM; return -1; }
+        *line = p;
+        *capacity = 128;
+    }
+    if (*line == NULL) {
         *capacity = 128;
         *line = allocate(*capacity);
         if (*line == NULL) {
@@ -784,7 +799,7 @@ ssize_t __iris_getline_impl(char **restrict line, size_t *restrict capacity,
         unsigned char character = stream->pushback_character;
         stream->flags &= ~STREAM_HAS_PUSHBACK;
         (*line)[length++] = (char)character;
-        if (character == '\n') {
+        if (character == delimiter) {
             (*line)[length] = '\0';
             return (ssize_t)length;
         }
@@ -810,7 +825,13 @@ ssize_t __iris_getline_impl(char **restrict line, size_t *restrict capacity,
 
         unsigned char *source = stream->buffer + stream->buffer_position;
         size_t available = stream->buffer_length - stream->buffer_position;
-        size_t chunk = newline_offset(source, available);
+        size_t chunk;
+        if (delimiter == '\n') {
+            chunk = newline_offset(source, available);
+        } else {
+            unsigned char *end = memchr(source, delimiter, available);
+            chunk = end ? (size_t)(end-source) : available;
+        }
         int found_newline = chunk < available;
         if (found_newline) chunk++;
         if (chunk > SIZE_MAX - length - 1) {
@@ -1054,7 +1075,8 @@ enum length_modifier {
     LENGTH_LONG_LONG,
     LENGTH_SIZE,
     LENGTH_PTRDIFF,
-    LENGTH_INTMAX
+    LENGTH_INTMAX,
+    LENGTH_LONG_DOUBLE
 };
 
 struct format_output {
@@ -1436,10 +1458,11 @@ static void normalize_decimal(long double *value, int *exponent)
     }
 }
 
+/* The caller has normalized value. Preserve its decimal exponent,
+   adjusting it only when rounding carries into another digit. */
 static void generate_significant_digits(long double value, char *digits,
     size_t count, int *exponent)
 {
-    normalize_decimal(&value, exponent);
     for (size_t index = 0; index <= count; index++) {
         int digit = (int)value;
         if (digit < 0) digit = 0;
@@ -1468,7 +1491,7 @@ static void generate_significant_digits(long double value, char *digits,
     }
 }
 
-static void emit_float_field(struct format_output *output, double input,
+static void emit_float_field(struct format_output *output, long double input,
     char conversion, int width, int precision, int precision_set,
     int left, int zero, int alternate, int plus, int space)
 {
@@ -1501,6 +1524,7 @@ static void emit_float_field(struct format_output *output, double input,
         }
     } else if (kind == 'e') {
         int exponent;
+        normalize_decimal(&magnitude, &exponent);
         size_t significant_count = (size_t)precision + 1;
         generate_significant_digits(magnitude, digits, significant_count, &exponent);
         body[body_length++] = digits[0];
@@ -1520,6 +1544,11 @@ static void emit_float_field(struct format_output *output, double input,
         normalize_decimal(&magnitude, &exponent);
         int integer_digits = exponent + 1;
         int places = integer_digits + precision;
+        if (places >= (int)sizeof digits - 1) {
+            errno = EOVERFLOW;
+            output->failed = 1;
+            return;
+        }
         int small_round_up = places == 0 && magnitude >= 5.0L;
         if (places <= 0) {
             if (small_round_up && precision == 0) {
@@ -1563,6 +1592,7 @@ static void emit_float_field(struct format_output *output, double input,
     } else {
         size_t significant_count = (size_t)precision;
         int exponent;
+        normalize_decimal(&magnitude, &exponent);
         generate_significant_digits(magnitude, digits, significant_count, &exponent);
         int scientific = exponent < -4 || exponent >= precision;
         if (scientific) {
@@ -1723,9 +1753,13 @@ static int render_format(struct format_output *output, const char *format,
             length = LENGTH_INTMAX;
             format++;
         } else if (*format == 'L') {
-            errno = EINVAL;
-            output->failed = 1;
-            break;
+            length = LENGTH_LONG_DOUBLE;
+            format++;
+            if (!*format || !strchr("fFeEgG", *format)) {
+                errno = EINVAL;
+                output->failed = 1;
+                break;
+            }
         }
 
         if (*format == '\0') {
@@ -1764,7 +1798,8 @@ static int render_format(struct format_output *output, const char *format,
             emit_string_field(output, string, width, left, precision, precision_set);
         } else if (conversion == 'f' || conversion == 'F' || conversion == 'e' ||
             conversion == 'E' || conversion == 'g' || conversion == 'G') {
-            double value = va_arg(*arguments, double);
+            long double value = length == LENGTH_LONG_DOUBLE
+                ? va_arg(*arguments, long double) : va_arg(*arguments, double);
             emit_float_field(output, value, conversion, width, precision,
                 precision_set, left, zero, alternate, plus, space);
         } else if (conversion == '%') {
@@ -1893,3 +1928,42 @@ int printf(const char *format, ...)
     va_end(arguments);
     return result;
 }
+
+#ifdef IRIS_SHARED
+_Static_assert(offsetof(FILE, file_descriptor) == 112, "x86-64 _IO_FILE fileno");
+
+size_t __fpending(FILE *stream)
+{
+    return (stream->flags & STREAM_LAST_WRITE) ? stream->buffer_length : 0;
+}
+
+void __fpurge(FILE *stream)
+{
+    stream->buffer_length = stream->buffer_position = 0;
+    stream->flags &= ~STREAM_HAS_PUSHBACK;
+}
+
+int __overflow(FILE *stream, int c)
+{
+    return c == EOF ? fflush(stream) : fputc(c, stream);
+}
+
+int __uflow(FILE *stream)
+{
+    return fgetc(stream);
+}
+
+extern __typeof__(fflush) fflush_unlocked __attribute__((alias("fflush")));
+extern __typeof__(clearerr) clearerr_unlocked __attribute__((alias("clearerr")));
+extern __typeof__(fputs) fputs_unlocked __attribute__((alias("fputs")));
+extern __typeof__(fputc) fputc_unlocked __attribute__((alias("fputc")));
+extern __typeof__(fread) fread_unlocked __attribute__((alias("fread")));
+extern __typeof__(fileno) fileno_unlocked __attribute__((alias("fileno")));
+extern __typeof__(fseek) fseeko __attribute__((alias("fseek")));
+extern __typeof__(ftell) ftello __attribute__((alias("ftell")));
+extern __typeof__(fwrite) fwrite_unlocked __attribute__((alias("fwrite")));
+#endif
+
+#ifdef IRIS_SHARED
+extern __typeof__(fopen) fopen64 __attribute__((alias("fopen")));
+#endif

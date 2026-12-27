@@ -74,6 +74,8 @@ struct tm *gmtime_r(const time_t *restrict timer, struct tm *restrict result)
     result->tm_wday = (int)(weekday < 0 ? weekday + 7 : weekday);
     result->tm_yday = (int)(days - days_from_civil(year, 1, 1));
     result->tm_isdst = 0;
+    result->tm_gmtoff = 0;
+    result->tm_zone = "UTC";
     return result;
 }
 
@@ -206,23 +208,35 @@ static void append_number(struct strftime_output *output, int64_t number,
     }
 }
 
+static const char *const weekdays_short[] = {
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+};
+static const char *const weekdays_long[] = {
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
+};
+static const char *const months_short[] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+};
+static const char *const months_long[] = {
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+};
+
+#ifdef IRIS_SHARED
+const char *__iris_time_item(unsigned item)
+{
+    if (item < 7) return weekdays_short[item];
+    if (item < 14) return weekdays_long[item - 7];
+    if (item < 26) return months_short[item - 14];
+    if (item < 38) return months_long[item - 26];
+    return "";
+}
+#endif
+
 size_t strftime(char *restrict buffer, size_t capacity,
     const char *restrict format, const struct tm *restrict time_value)
 {
-    static const char *const weekdays_short[] = {
-        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
-    };
-    static const char *const weekdays_long[] = {
-        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
-    };
-    static const char *const months_short[] = {
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
-    };
-    static const char *const months_long[] = {
-        "January", "February", "March", "April", "May", "June",
-        "July", "August", "September", "October", "November", "December"
-    };
     if (buffer == NULL || format == NULL || time_value == NULL) {
         return 0;
     }
@@ -359,3 +373,6 @@ size_t strftime(char *restrict buffer, size_t capacity,
     }
     return output.failed ? 0 : output.length;
 }
+/* The only timezone in Iris is UTC. */
+time_t timegm(struct tm *time) { return mktime(time); }
+void tzset(void) {}

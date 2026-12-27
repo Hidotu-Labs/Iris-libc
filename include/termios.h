@@ -5,7 +5,11 @@ typedef unsigned char cc_t;
 typedef unsigned int speed_t;
 typedef unsigned int tcflag_t;
 
+#ifdef IRIS_SHARED
+#define NCCS 32
+#else
 #define NCCS 19
+#endif
 
 struct termios {
     tcflag_t c_iflag;
@@ -14,6 +18,9 @@ struct termios {
     tcflag_t c_lflag;
     cc_t c_line;
     cc_t c_cc[NCCS];
+#ifdef IRIS_SHARED
+    speed_t c_ispeed, c_ospeed;
+#endif
 };
 
 #define BRKINT 0x0002

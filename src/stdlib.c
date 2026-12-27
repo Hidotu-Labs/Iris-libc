@@ -112,12 +112,46 @@ void *malloc(size_t size)
     return malloc_slow(size);
 }
 
+#ifdef IRIS_SHARED
+/* A larger alignment requires padding. Keep the original allocation just
+   before a synthetic header so ordinary free and realloc still work. */
+void *aligned_alloc(size_t alignment, size_t size)
+{
+    if (!alignment || (alignment & (alignment - 1))) {
+        errno = EINVAL;
+        return NULL;
+    }
+    if (alignment <= 16)
+        return malloc(size);
+    size_t extra = alignment - 1 + sizeof(struct alloc_header) + sizeof(void *);
+    if (size > SIZE_MAX - extra) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    void *raw = malloc(size + extra);
+    if (!raw)
+        return NULL;
+    uintptr_t address = ((uintptr_t)raw + extra) & ~(alignment - 1);
+    struct alloc_header *header = (struct alloc_header *)address - 1;
+    header->capacity = size;
+    header->tag = SIZE_MAX;
+    ((void **)header)[-1] = raw;
+    return (void *)address;
+}
+#endif
+
 void free(void *pointer)
 {
     if (__builtin_expect(pointer == NULL, 0)) {
         return;
     }
     struct alloc_header *header = ((struct alloc_header *)pointer) - 1;
+#ifdef IRIS_SHARED
+    if (header->tag == SIZE_MAX) {
+        free(((void **)header)[-1]);
+        return;
+    }
+#endif
     if (__builtin_expect(header->tag < IRIS_CLASS_COUNT, 1)) {
         struct free_node *node = (struct free_node *)pointer;
         node->next = free_lists[header->tag];
@@ -281,6 +315,43 @@ static int find_env_index(const char *name, size_t name_length)
     return -1;
 }
 
+static int install_environment_entry(int existing, char *entry)
+{
+    if (existing >= 0) {
+        environ[existing] = entry;
+        return 0;
+    }
+
+    size_t count = 0;
+    if (environ != NULL) {
+        while (environ[count] != NULL) {
+            count++;
+        }
+    }
+
+    if (environ != iris_environ_array || count + 2U > iris_environ_capacity) {
+        size_t new_capacity = count + 8U;
+        char **new_array = (char **)malloc(new_capacity * sizeof(char *));
+        if (new_array == NULL) {
+            errno = ENOMEM;
+            return -1;
+        }
+        for (size_t index = 0; index < count; index++) {
+            new_array[index] = environ[index];
+        }
+        if (environ == iris_environ_array) {
+            free(iris_environ_array);
+        }
+        iris_environ_array = new_array;
+        iris_environ_capacity = new_capacity;
+        environ = iris_environ_array;
+    }
+
+    environ[count] = entry;
+    environ[count + 1U] = NULL;
+    return 0;
+}
+
 int setenv(const char *name, const char *value, int overwrite)
 {
     if (name == NULL || *name == '\0' || strchr(name, '=') != NULL ||
@@ -305,41 +376,20 @@ int setenv(const char *name, const char *value, int overwrite)
     entry[name_length] = '=';
     memcpy(entry + name_length + 1U, value, value_length + 1U);
 
-    if (existing >= 0) {
-        environ[existing] = entry;
-        return 0;
-    }
-
-    size_t count = 0;
-    if (environ != NULL) {
-        while (environ[count] != NULL) {
-            count++;
-        }
-    }
-
-    if (environ != iris_environ_array || count + 2U > iris_environ_capacity) {
-        size_t new_capacity = count + 8U;
-        char **new_array = (char **)malloc(new_capacity * sizeof(char *));
-        if (new_array == NULL) {
-            free(entry);
-            errno = ENOMEM;
-            return -1;
-        }
-        for (size_t index = 0; index < count; index++) {
-            new_array[index] = environ[index];
-        }
-        if (environ == iris_environ_array) {
-            free(iris_environ_array);
-        }
-        iris_environ_array = new_array;
-        iris_environ_capacity = new_capacity;
-        environ = iris_environ_array;
-    }
-
-    environ[count] = entry;
-    environ[count + 1U] = NULL;
-    return 0;
+    int result = install_environment_entry(existing, entry);
+    if (result) free(entry);
+    return result;
 }
+
+#ifdef IRIS_SHARED
+int putenv(char *entry)
+{
+    char *eq = strchr(entry, '=');
+    if (!eq) return unsetenv(entry);
+    if (eq == entry) { errno = EINVAL; return -1; }
+    return install_environment_entry(find_env_index(entry, eq-entry), entry);
+}
+#endif
 
 int unsetenv(const char *name)
 {
@@ -449,40 +499,31 @@ unsigned long strtoul(const char *restrict string, char **restrict end_pointer,
         return 0;
     }
 
-    unsigned long cutoff = ULONG_MAX / (unsigned long)base;
-    unsigned long cutlim = ULONG_MAX % (unsigned long)base;
+    const char *digits = cursor;
     unsigned long value = 0;
-    int any = 0;
-    int overflow = 0;
-
     for (;;) {
         int digit = digit_value((unsigned char)*cursor);
-        if (digit < 0 || digit >= base) {
+        if ((unsigned)digit >= (unsigned)base)
             break;
+        ++cursor;
+        /* Use the multiply and add carry flags rather than dividing by
+           the base to compute a cutoff on every conversion. */
+        if (__builtin_mul_overflow(value, (unsigned long)base, &value) ||
+            __builtin_add_overflow(value, (unsigned long)digit, &value)) {
+            while ((unsigned)digit_value((unsigned char)*cursor) < (unsigned)base)
+                ++cursor;
+            if (end_pointer)
+                *end_pointer = (char *)cursor;
+            errno = ERANGE;
+            return ULONG_MAX;
         }
-        any = 1;
-        if (value > cutoff || (value == cutoff && (unsigned long)digit > cutlim)) {
-            overflow = 1;
-        } else {
-            value = value * (unsigned long)base + (unsigned long)digit;
-        }
-        cursor++;
     }
-
-    if (end_pointer != NULL) {
-        *end_pointer = (char *)(any ? cursor : string);
-    }
-    if (!any) {
-        return 0;
-    }
-    if (overflow) {
-        errno = ERANGE;
-        return ULONG_MAX;
-    }
-    return negative ? (unsigned long)(-(long)value) : value;
+    if (end_pointer)
+        *end_pointer = (char *)(cursor == digits ? string : cursor);
+    return negative ? 0UL - value : value;
 }
 
-long strtol(const char *restrict string, char **restrict end_pointer, int base)
+static long parse_long(const char *restrict string, char **restrict end_pointer, int base, int binary)
 {
     const char *cursor = string;
     while (is_space_char((unsigned char)*cursor)) {
@@ -497,7 +538,11 @@ long strtol(const char *restrict string, char **restrict end_pointer, int base)
         cursor++;
     }
 
-    if (base == 0) {
+    if (binary && (base == 0 || base == 2) && cursor[0] == '0' &&
+        (cursor[1] == 'b' || cursor[1] == 'B') && (cursor[2] == '0' || cursor[2] == '1')) {
+        cursor += 2;
+        base = 2;
+    } else if (base == 0) {
         if (cursor[0] == '0') {
             if ((cursor[1] == 'x' || cursor[1] == 'X') &&
                 digit_value((unsigned char)cursor[2]) >= 0 &&
@@ -600,6 +645,19 @@ long strtol(const char *restrict string, char **restrict end_pointer, int base)
     }
     return negative ? (long)(0UL - value) : (long)value;
 }
+
+long strtol(const char *s, char **end, int base)
+{
+    return parse_long(s, end, base, 0);
+}
+
+#ifdef IRIS_SHARED
+long __isoc23_strtol(const char *s, char **end, int base)
+{
+    return parse_long(s, end, base, 1);
+}
+extern __typeof__(__isoc23_strtol) __isoc23_strtoimax __attribute__((alias("__isoc23_strtol")));
+#endif
 
 int atoi(const char *string)
 {
@@ -898,14 +956,14 @@ static void merge_sort_4(uint32_t *base, uint32_t *tmp, size_t count,
 }
 
 static void qsort_range(unsigned char *base, size_t low, size_t high, size_t size,
-    int (*compare)(const void *, const void *))
+    int (*compare)(const void *, const void *, void *), void *ctx)
 {
     while (low < high) {
         if (high - low < 16) {
             for (size_t i = low + 1; i <= high; i++) {
                 size_t j = i;
                 while (j > low &&
-                    compare(base + (j - 1) * size, base + j * size) > 0) {
+                    compare(base + (j - 1) * size, base + j * size, ctx) > 0) {
                     swap_bytes(base + (j - 1) * size, base + j * size, size);
                     j--;
                 }
@@ -914,13 +972,13 @@ static void qsort_range(unsigned char *base, size_t low, size_t high, size_t siz
         }
 
         size_t mid = low + (high - low) / 2;
-        if (compare(base + mid * size, base + low * size) < 0) {
+        if (compare(base + mid * size, base + low * size, ctx) < 0) {
             swap_bytes(base + mid * size, base + low * size, size);
         }
-        if (compare(base + high * size, base + low * size) < 0) {
+        if (compare(base + high * size, base + low * size, ctx) < 0) {
             swap_bytes(base + high * size, base + low * size, size);
         }
-        if (compare(base + mid * size, base + high * size) < 0) {
+        if (compare(base + mid * size, base + high * size, ctx) < 0) {
             swap_bytes(base + mid * size, base + high * size, size);
         }
 
@@ -930,10 +988,10 @@ static void qsort_range(unsigned char *base, size_t low, size_t high, size_t siz
         for (;;) {
             do {
                 i++;
-            } while (i < high && compare(base + i * size, pivot) < 0);
+            } while (i < high && compare(base + i * size, pivot, ctx) < 0);
             do {
                 j--;
-            } while (j > low && compare(base + j * size, pivot) > 0);
+            } while (j > low && compare(base + j * size, pivot, ctx) > 0);
             if (i >= j) {
                 break;
             }
@@ -943,12 +1001,12 @@ static void qsort_range(unsigned char *base, size_t low, size_t high, size_t siz
 
         if (i - low < high - i) {
             if (i > low) {
-                qsort_range(base, low, i - 1, size, compare);
+                qsort_range(base, low, i - 1, size, compare, ctx);
             }
             low = i + 1;
         } else {
             if (i + 1 < high) {
-                qsort_range(base, i + 1, high, size, compare);
+                qsort_range(base, i + 1, high, size, compare, ctx);
             }
             if (i == 0) {
                 return;
@@ -957,6 +1015,20 @@ static void qsort_range(unsigned char *base, size_t low, size_t high, size_t siz
         }
     }
 }
+
+typedef int (*simple_compare)(const void *, const void *);
+static int compare_simple(const void *a, const void *b, void *ctx)
+{
+    return (*(simple_compare *)ctx)(a, b);
+}
+
+#ifdef IRIS_SHARED
+void qsort_r(void *base, size_t count, size_t size,
+    int (*compare)(const void *, const void *, void *), void *ctx)
+{
+    if (count > 1 && size) qsort_range(base, 0, count-1, size, compare, ctx);
+}
+#endif
 
 void qsort(void *base, size_t count, size_t size,
     int (*compare)(const void *, const void *))
@@ -969,11 +1041,11 @@ void qsort(void *base, size_t count, size_t size,
         merge_sort_4((uint32_t *)base, tmp, count, compare);
         return;
     }
-    qsort_range((unsigned char *)base, 0, count - 1, size, compare);
+    qsort_range((unsigned char *)base, 0, count - 1, size, compare_simple, &compare);
 }
 
-unsigned long long strtoull(const char *restrict string,
-    char **restrict end_pointer, int base)
+static unsigned long long parse_unsigned_long_long(const char *restrict string,
+    char **restrict end_pointer, int base, int binary_prefix)
 {
     const char *cursor = string;
     while (is_space_char((unsigned char)*cursor)) {
@@ -988,7 +1060,12 @@ unsigned long long strtoull(const char *restrict string,
         cursor++;
     }
 
-    if (base == 0) {
+    if (binary_prefix && (base == 0 || base == 2) && cursor[0] == '0' &&
+        (cursor[1] == 'b' || cursor[1] == 'B') &&
+        (cursor[2] == '0' || cursor[2] == '1')) {
+        cursor += 2;
+        base = 2;
+    } else if (base == 0) {
         if (cursor[0] == '0') {
             if ((cursor[1] == 'x' || cursor[1] == 'X') &&
                 digit_value((unsigned char)cursor[2]) >= 0 &&
@@ -1046,8 +1123,22 @@ unsigned long long strtoull(const char *restrict string,
         errno = ERANGE;
         return ULLONG_MAX;
     }
-    return negative ? (unsigned long long)(-(long long)value) : value;
+    return negative ? 0ULL - value : value;
 }
+
+unsigned long long strtoull(const char *restrict string,
+    char **restrict end_pointer, int base)
+{
+    return parse_unsigned_long_long(string, end_pointer, base, 0);
+}
+
+#ifdef IRIS_SHARED
+uintmax_t __isoc23_strtoumax(const char *restrict string,
+    char **restrict end_pointer, int base)
+{
+    return parse_unsigned_long_long(string, end_pointer, base, 1);
+}
+#endif
 
 long long strtoll(const char *restrict string, char **restrict end_pointer,
     int base)

@@ -1,2 +1,3 @@
 /build/
 /libc.a
+__pycache__/
